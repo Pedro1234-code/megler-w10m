@@ -32,6 +32,7 @@ typedef struct mg_nwindow {
     int buffer_width, buffer_height;   /* what the app asked to render at (ANativeWindow_setBuffersGeometry); 0: the surface's size */
     int format;
     const mg_nwindow_ops *ops;     /* a window that is not a driver's (a SurfaceView's: drivers/mg_java_ndk.c); NULL for a driver's */
+    i32 dataspace;                 /* what ANativeWindow_setBuffersDataSpace said (ADataSpace); 0, UNKNOWN, before */
 } mg_nwindow;
 
 /*
@@ -47,6 +48,7 @@ struct mg_nwindow_ops {
     /* ANativeWindow_lock and ANativeWindow_unlockAndPost: buffer an ANativeWindow_Buffer, dirty an ARect or NULL; 0 or Android's negative error. */
     int (*lock)(mg_nwindow *w, void *buffer, i32 *dirty);
     int (*unlock)(mg_nwindow *w);
+#if MG_MOBILE_GRAPHICS
     /*
      * An EGL window surface on it (eglCreateWindowSurface), made with the first of `configs` (EGL configurations) that works:
      * its object, NULL when none can be made. Then for that object: the EGLSurface of EGL's own it is now and its size, which
@@ -56,6 +58,17 @@ struct mg_nwindow_ops {
     void *(*egl_create)(mg_nwindow *w, void *const *configs, int count);
     void *(*egl_handle)(void *surface, int *width, int *height);
     bool (*egl_swap)(void *surface);
+#else
+    /*
+     * An EGL window surface on it (eglCreateWindowSurface), made with the first of `configs` (EGL configurations) that works:
+     * its object, NULL when none can be made. Then for that object: the EGLSurface of EGL's own it is now and its size, which
+     * the app's surface stands for in every EGL call (it is another after a swap that found the window resized); a swap on the
+     * calling thread, the surface current there (0 on success, otherwise an EGL error); and its end.
+     */
+    void *(*egl_create)(mg_nwindow *w, void *const *configs, int count);
+    void *(*egl_handle)(void *surface, int *width, int *height);
+    i32 (*egl_swap)(void *surface);
+#endif
     void (*egl_destroy)(void *surface);
     /* The last reference went. */
     void (*gone)(mg_nwindow *w);
@@ -65,6 +78,11 @@ struct mg_nwindow_ops {
      * software buffer instead (lock, unlock). NULL: always so.
      */
     bool (*compose)(mg_nwindow *w, const mg_nwindow_layer *layers, int n, int width, int height);
+    /*
+     * The size an EGL window surface on it renders at from its next swap on, the window as it is now: what eglQuerySurface
+     * says of the surface's width and height, as Android's EGL asks the window each time. NULL: the surface's own size.
+     */
+    void (*egl_size)(mg_nwindow *w, int *width, int *height);
 };
 
 mg_nwindow *mg_nwindow_create(int width, int height);
@@ -85,6 +103,24 @@ mg_input_queue *mg_input_queue_create(void);
 /* A touch in surface pixels; phase: 0 down, 1 move, 2 up, 3 cancel. Builds the Android motion event, multi-touch included. */
 void mg_input_queue_touch(mg_input_queue *q, int phase, int pointer_id, float x, float y);
 void mg_input_queue_key(mg_input_queue *q, int keycode, bool down);
+/*
+ * One whole event as the framework has it (android.view.InputQueue.meglerSend, for an app that reads its window's input
+ * itself): a key with its device, source, meta state, repeat count and flags, or a pointer's event -- a touch, a mouse, a
+ * game controller's sticks -- with its source, device, buttons and each pointer's id, tool and axes (Android's axis numbers,
+ * the first MG_INPUT_AXES of them). The getters (AMotionEvent_getAxisValue, AInputEvent_getSource...) answer what it says.
+ */
+#define MG_INPUT_POINTERS 10
+#define MG_INPUT_AXES 32
+typedef struct mg_input_desc {
+    bool key;
+    int action, source, device, meta, flags;
+    int keycode, scancode, repeat;
+    int button_state, action_button, edge_flags, pointer_count;
+    i64 down_ago_ns;                   /* how long before now the gesture (or the key's first down) began */
+    int ids[MG_INPUT_POINTERS], tools[MG_INPUT_POINTERS];
+    float axes[MG_INPUT_POINTERS][MG_INPUT_AXES];
+} mg_input_desc;
+void mg_input_queue_event(mg_input_queue *q, const mg_input_desc *d);
 /*
  * A key native code finishes without handling it (AInputQueue_finishEvent with handled 0) is given to `fn`, on the thread that
  * finished it: the Java driver's queue of a window's input passes it on to the window's activity, as Android does.

@@ -422,7 +422,7 @@ static void first_connection_began(gsock *s, const mg_sockaddr *a)
  * and an app that stands still waits on one of them: a request sent and no answer, or nothing sent at all. A connection
  * whose counts have not changed is not said again. At most 64 connections are followed at once.
  */
-static mg_lock g_open_lock = MG_LOCK_INIT;
+static mg_lock g_open_lock = MG_LOCK_NAMED("the sockets' lock");
 static gsock *g_open[64];
 
 static void open_round(void)
@@ -1942,6 +1942,8 @@ static int g_shutdown(int fd, int how)
     return e ? fail(e) : 0;
 }
 
+int mg_net_shutdown_fd(int fd) { return g_shutdown(fd, 2); }
+
 static int name_of(int fd, void *addr, u32 *len, bool peer)
 {
     mg_sockaddr a;
@@ -2107,7 +2109,8 @@ static int setsockopt_held(gsock *s, int level, int name, const void *val, u32 l
                 return 0;
             }
             return set_host(s, MG_SO_SNDBUF, v, "SO_SNDBUF");
-        case G_SO_REUSEPORT: return quietly("SO_REUSEPORT");
+        /* (Linux's sharing of a port: Windows' SO_REUSEADDR for datagrams, kept for a stream, mg_sock_set; issue #90.) */
+        case G_SO_REUSEPORT: return local ? 0 : set_host(s, MG_SO_REUSEPORT, v != 0, "SO_REUSEPORT");
         case G_SO_PRIORITY: return quietly("SO_PRIORITY");
         case G_SO_MARK: return quietly("SO_MARK");
         case G_SO_BINDTODEVICE: return quietly("SO_BINDTODEVICE");
@@ -2290,7 +2293,10 @@ static int getsockopt_held(gsock *s, int level, int name, void *val, u32 *len)
             return give_int(v != 0, val, len);
         }
         case G_SO_RCVLOWAT: case G_SO_SNDLOWAT: return give_int(1, val, len);
-        case G_SO_PRIORITY: case G_SO_MARK: case G_SO_REUSEPORT: case G_SO_PASSCRED: case G_SO_TIMESTAMP: case G_SO_DEBUG: return give_int(0, val, len);
+        case G_SO_REUSEPORT:
+            if (local || get_host(s, MG_SO_REUSEPORT, &v) != 0) v = 0;
+            return give_int(v != 0, val, len);
+        case G_SO_PRIORITY: case G_SO_MARK: case G_SO_PASSCRED: case G_SO_TIMESTAMP: case G_SO_DEBUG: return give_int(0, val, len);
         default: return GE_NOPROTOOPT;
         }
     }
@@ -2443,8 +2449,8 @@ static g_cmsghdr *g_cmsg_nxthdr(const g_msghdr *msg, g_cmsghdr *c)
 /* FD_SET, FD_CLR and FD_ISSET as bionic's fortified header calls them: checked against the set's 1024 descriptors. */
 static void fd_checked(int fd, size_t size, const char *what)
 {
-    if (fd < 0 || fd >= 1024) mg_fatal("guest: %s: descriptor %d is outside an fd_set", what, fd);
-    if (size < 128) mg_fatal("guest: %s: an fd_set of %u bytes", what, (unsigned)size);
+    if (fd < 0 || fd >= 1024) mg_guest_fatal("guest: %s: descriptor %d is outside an fd_set", what, fd);
+    if (size < 128) mg_guest_fatal("guest: %s: an fd_set of %u bytes", what, (unsigned)size);
 }
 static void g_fd_set_chk(int fd, u32 *set, size_t size) { fd_checked(fd, size, "FD_SET"); set[fd / 32] |= 1u << (fd % 32); }
 static void g_fd_clr_chk(int fd, u32 *set, size_t size) { fd_checked(fd, size, "FD_CLR"); set[fd / 32] &= ~(1u << (fd % 32)); }

@@ -80,6 +80,7 @@ struct mg_ld_text {
     u32 *island_abs[2];         /* offsets of words there holding an address of the copy's own */
     u32 nisland_abs[2];
     mg_addr *svc;               /* traps the patch recorded, by address from base (bit 0: Thumb) */
+    i8 *svc_reg;                /* and each one's register: a thread-pointer read's trap's (arm/mg_patch.c), -1 a system call's */
     u32 nsvc;
     u8 *packed;                 /* x86: the first copy's pages of code it unpacks as it runs (mg_lib's packed), as many bytes as npacked */
     size_t npacked;
@@ -96,6 +97,8 @@ struct mg_ld_text {
      * of the loader's), the writable view fills go through (a granule kept mapped), what could not be read.
      */
     bool demand;
+    bool no_section_write;      /* the host writes no section without a view (mg_section_write): fills go through the window */
+    u8 *page_buf;               /* a page made here before it is written into the section (fill_page) */
     mg_file *file;
     u64 file_at;
     u8 *filled;
@@ -291,6 +294,7 @@ static void text_free(mg_ld_text *t)
     if (t->file) mg_file_close(t->file);
     if (t->sec) mg_section_close(t->sec);
     free(t->filled);
+    free(t->page_buf);
     free(t->name);
     free(t->path);
     free(t->segs);
@@ -302,6 +306,7 @@ static void text_free(mg_ld_text *t)
     free(t->island_abs[0]);
     free(t->island_abs[1]);
     free(t->svc);
+    free(t->svc_reg);
     free(t->packed);
     free(t->prot);
     free(t->own);
@@ -540,9 +545,22 @@ static u8 *window(mg_ld_text *t, u64 off)
 static bool fill_page(mg_ld_text *t, size_t pi)
 {
     mg_addr va = t->tlo + (mg_addr)pi * MG_PAGE;
-    u8 *dst = window(t, (u64)pi * MG_PAGE);
+    u8 *dst = t->page_buf, *win;
     int i;
-    if (!dst) return false;
+    /*
+     * The page made in a buffer of the text's and written into the section with no view of it where the host can (QNX:
+     * mg_section_write); else through the writable window. On the BlackBerry Leap each window, mapped, written and unmapped,
+     * cost 80 ms: Chromium's WebView, 5000 pages of its library filled as it ran, took a minute to show Google's sign-in
+     * page, which Google Play services gives 60 s.
+     */
+    if (!dst) {
+        if (t->no_section_write || !(dst = t->page_buf = (u8 *)malloc(MG_PAGE))) dst = NULL;
+    }
+    if (!dst) {
+        if (!(dst = window(t, (u64)pi * MG_PAGE))) return false;
+    } else {
+        memset(dst, 0, MG_PAGE);
+    }
     for (i = 0; i < t->nsegs; i++) {
         const text_seg *s = &t->segs[i];
         mg_addr a = s->vaddr > va ? s->vaddr : va, b = s->vaddr + s->filesz < va + MG_PAGE ? s->vaddr + s->filesz : va + MG_PAGE;
@@ -551,6 +569,12 @@ static bool fill_page(mg_ld_text *t, size_t pi)
             return false;
     }
     apply_edits(t, va, dst, MG_PAGE, 0);
+    if (dst == t->page_buf && !mg_section_write(t->sec, (u64)pi * MG_PAGE, dst, MG_PAGE)) {
+        /* (No such write here: through the window from now on.) */
+        t->no_section_write = true;
+        if (!(win = window(t, (u64)pi * MG_PAGE))) return false;
+        memcpy(win, dst, MG_PAGE);
+    }
     bit_set(t->filled, pi);
     t->nfilled++;
     return true;
@@ -689,6 +713,61 @@ static bool pages_in(const void *p, size_t size, bool app)
         }
     }
     return ok;
+}
+
+/*
+ * With the flag ld-demand-audit, at a fault the app did not survive: every page of every copy's span filled as touched that
+ * has its access, compared with what it is to hold -- the file's bytes, the patch's, the copy's own addresses -- and those
+ * that differ said (the first 40), with how many of their bytes are zero. Chromium's WebView read zeros in its own SkSL
+ * modules' text on the BlackBerry Leap ("Unable to load module sksl_shared"), and not with the flag ld-no-demand.
+ */
+void mg_ld_text_audit(void)
+{
+    i32 from = 0;
+    mg_lib *lib;
+    u8 *want = (u8 *)malloc(MG_PAGE);
+    int said = 0, libs = 0;
+    u32 looked = 0, differ = 0;
+    if (!want) return;
+    while ((lib = range_next(0, (mg_addr)-1, &from)) != NULL) {
+        mg_ld_text *t = lib->text;
+        mg_addr delta;
+        size_t pi;
+        u32 l_looked = 0, l_differ = 0;
+        if (!t || !t->demand || !lib->text_seen) continue;
+        libs++;
+        delta = (mg_addr)lib->base - t->base0;
+        for (pi = 0; pi < t->pages; pi++) {
+            mg_addr va = t->tlo + (mg_addr)pi * MG_PAGE;
+            const u8 *have = lib->base + va;
+            int i, err = 0;
+            size_t k, zeros = 0, first = MG_PAGE;
+            if (!t->prot[pi] || !bit(lib->text_seen, pi) || (lib->text_app && bit(lib->text_app, pi))) continue;
+            memset(want, 0, MG_PAGE);
+            for (i = 0; i < t->nsegs; i++) {
+                const text_seg *s = &t->segs[i];
+                mg_addr a = s->vaddr > va ? s->vaddr : va, b = s->vaddr + s->filesz < va + MG_PAGE ? s->vaddr + s->filesz : va + MG_PAGE;
+                if (b > a) mg_file_pread(t->file, want + (a - va), (size_t)(b - a), t->file_at + s->offset + (a - s->vaddr), &err);
+            }
+            apply_edits(t, va, want, MG_PAGE, own_page(t, pi) ? delta : 0);
+            l_looked++;
+            if (!memcmp(want, have, MG_PAGE)) continue;
+            for (k = 0; k < MG_PAGE; k++) {
+                if (have[k] != want[k] && first == MG_PAGE) first = k;
+                if (!have[k] && want[k]) zeros++;
+            }
+            l_differ++;
+            if (said++ < 40)
+                mg_warn("ld audit: %s+0x%x (page %u of the span, %s, filled %d, own %d): differs from byte %u on, %u bytes zero that are not",
+                        lib->name, (unsigned)va, (unsigned)pi, t->prot[pi] == MG_PROT_RX ? "code" : "read-only data",
+                        (int)bit(t->filled, pi), (int)own_page(t, pi), (unsigned)first, (unsigned)zeros);
+        }
+        looked += l_looked;
+        differ += l_differ;
+        mg_warn("ld audit: %s: %u pages with their access looked at, %u differ", lib->name, (unsigned)l_looked, (unsigned)l_differ);
+    }
+    mg_warn("ld audit: %d libraries filled as touched, %u pages looked at, %u differ", libs, (unsigned)looked, (unsigned)differ);
+    free(want);
 }
 
 /* A file's or a socket's write is about to read an app's buffer: what of it is in a span not filled yet is filled. */
@@ -934,7 +1013,11 @@ static mg_ld_text *text_record(mg_lib *lib, const lib_source *src, size_t map_si
     /* Its traps, by address from base: in the image, or in an island, which is as far from it in every copy. */
     for (s = lib->svc_sites; s; s = s->next) n++;
     t->svc = (mg_addr *)mg_alloc((n + 1) * sizeof(*t->svc));
-    for (s = lib->svc_sites; s; s = s->next) t->svc[t->nsvc++] = s->pc - (mg_addr)lib->base;
+    t->svc_reg = (i8 *)mg_alloc(n + 1);
+    for (s = lib->svc_sites; s; s = s->next) {
+        t->svc_reg[t->nsvc] = s->tp_reg;
+        t->svc[t->nsvc++] = s->pc - (mg_addr)lib->base;
+    }
     return t;
 }
 
@@ -1030,7 +1113,7 @@ bool mg_ld_text_make(mg_lib *lib, const lib_source *src, size_t map_size, size_t
         text_free(t);
         return true;
     }
-    t->sec = mg_section_create(size);
+    t->sec = mg_section_create_code(size);
     if (!eager) {
         t->file = mg_file_open(src->path, MG_O_READ, &err);
         t->file_at = src->file ? 0 : src->at;
@@ -1148,7 +1231,9 @@ void mg_ld_text_clone(mg_lib *lib)
         mg_svc_site *s = (mg_svc_site *)mg_alloc(sizeof(*s));
         s->pc = t->svc[i] + (mg_addr)lib->base;
         s->watched = false;
-        s->tp_reg = -1;
+        s->tp_reg = t->svc_reg[i];
+        s->use = 0;
+        s->use_offset = 0;
         s->next = lib->svc_sites;
         lib->svc_sites = s;
     }

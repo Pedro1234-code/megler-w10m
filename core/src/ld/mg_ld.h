@@ -39,8 +39,8 @@ typedef struct mg_lib mg_lib;
 struct mg_zip;
 
 /* Where libraries come from: the APKs' lib/armeabi-v7a/ (or lib/armeabi/) directories, in the order added -- the app's and
-   its splits (MG_APK_MAX_SPLITS), and the WebView's. */
-#define MG_LD_MAX_APKS 40
+   its splits (MG_APK_MAX_SPLITS, 96), and the WebView's. */
+#define MG_LD_MAX_APKS 104
 bool mg_ld_add_apk(const char *path);
 /*
  * Service APK libraries and their dependencies are isolated from the client's; so are a module's, whose class loader has a
@@ -201,6 +201,8 @@ const void *mg_ld_find_eh_frame_hdr(mg_addr pc, const u8 **lo, const u8 **hi);
  * system's own (libc.so, liblog.so: the shims) are one for both.
  */
 void mg_ld_add_runtime_dir(const char *dir);
+/* Whether a runtime folder (mg_ld_add_runtime_dir) has a library of this name. */
+bool mg_ld_has_runtime_lib(const char *name);
 mg_lib *mg_ld_load_runtime(const char *name);
 /*
  * One of the app's libraries loaded into a range the app has reserved (android_dlopen_ext with ANDROID_DLEXT_RESERVED_ADDRESS,
@@ -325,6 +327,7 @@ void mg_ld_set_verbosity(int v);
 typedef struct mg_ld_stats {
     u32 tp_reads;          /* thread-pointer reads redirected */
     u32 tp_reads_failed;   /* found but out of reach of an island */
+    u32 tp_trapped;        /* 32-bit ARM: of tp_reads, those out of every island's reach made traps the fault handler answers */
     u32 plt_entries;       /* ARM-mode PLT entries rewritten */
     u32 arm_functions;     /* exported functions in ARM (not Thumb) mode */
     u32 thumb_functions;
@@ -395,6 +398,8 @@ bool mg_ld_text_page_in(const void *p, size_t size);
  * taken. The bytes written into `out` (each part on a line of its own, starting "\n  "), 0 where neither is in a span.
  */
 size_t mg_ld_text_explain(mg_addr address, mg_addr pc, bool write, bool exec, char *out, size_t cap);
+/* With the flag ld-demand-audit: the pages of the texts filled as touched that have their access, compared with what they are to hold. */
+void mg_ld_text_audit(void);
 /* The bytes of the libraries' reservations reserved and not committed (the gaps between and after their segments). */
 u64 mg_ld_reserved_bytes(void);
 /* Whether a thread's stack for system calls (mg_tls.c, MG_TCB_SYSCALL) lies in [base, base + size): the census of the addresses asks. */

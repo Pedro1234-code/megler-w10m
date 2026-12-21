@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../artvm/mg_artvm.h"
 #include "../bionic/mg_bionic.h"
 #include "../dvm/mg_dvm_internal.h"
 #include "../ld/mg_ld.h"
@@ -211,7 +212,10 @@ static aw_pixel_info *sw_access_pixels(void *env, mg_jobj *java_canvas)
     sw_pixels *p;
     mg_jvalue v;
     (void)env;
-    if (!java_canvas || !java_canvas->dvm || !mg_dvm_instance_of(java_canvas, "android/graphics/Canvas")) return NULL;
+    /* Chromium hands over its own JNI reference: under ART one of ART's, made a handle here (Megler's runtime's are its
+       objects already). */
+    if (mg_artvm_routed()) java_canvas = mg_artvm_handle((void *)java_canvas);
+    if (!MG_RUNTIME_OBJ(java_canvas) || !mg_dvm_instance_of(java_canvas, "android/graphics/Canvas")) return NULL;
     v.j = 0;
     if (!mg_dvm_get_field(java_canvas, "mNative", &v)) {
         mg_dvm_clear_pending();
@@ -764,6 +768,9 @@ static i64 wv_draw(wv_functor *f, int l, int t, int w, int h)
     rendered = mg_time_monotonic_ns();
     wv_trace(f, l, t, w, h);
     if (!mg_java_gl_share_frame(W.display, f->surface, &f->share, WV_PICTURES + f->id, f->pw, f->ph)) {
+#if !MG_MOBILE_GRAPHICS
+        if (f->share.mutex_failed) wv_surface_free(f);
+#endif
         mg_note_once("webview: the shell did not take a functor's picture: pages are drawn in software");
         return 0;
     }
@@ -812,7 +819,13 @@ static MG_HOSTCB void wv_main(void *arg)
     mg_gthread_self();
     mg_dvm_self();
     mg_dvm_thread_attach("WebView RenderThread", NULL, true);
-    mg_thread_runs_app_code();
+    /*
+     * At the display's level, as Android's RenderThread is (nice -10: above normal here), and an app's thread for the watch of
+     * starved threads: below normal, as it ran before, the page drawn into every frame of a WebView waited behind the app's
+     * other threads (Spotify's Wrapped popup, 20 ms a functor's draw, 0.1.0.889).
+     */
+    mg_thread_set_app(mg_thread_current());
+    mg_thread_set_priority(NULL, 1);
     mg_lock_acquire(&g_wv_lock);
     for (;;) {
         while (!W.asked && W.releases <= 0 && !W.behind) mg_cond_wait(&g_wv_wake, &g_wv_lock);

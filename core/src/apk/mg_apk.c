@@ -429,6 +429,10 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
         if (attrs[i].id == ATTR_PERMISSION && !strcmp(tag, "receiver") && !strcmp(attrs[i].text, SMS_RETRIEVER_SENDER)) info->sms_retriever = true;
     }
     if (name && !strcmp(tag, "action") && !strcmp(name->text, SMS_RETRIEVED_ACTION)) info->sms_retriever = true;
+    /* A component of microG's own: microG, whatever its package and its files are (mg_apk_info.microg_components). */
+    if (c->in_application && name && name->type == 0x03 && !strncmp(name->text, "org.microg.", 11) &&
+        (!strcmp(tag, "service") || !strcmp(tag, "activity") || !strcmp(tag, "activity-alias") || !strcmp(tag, "receiver") || !strcmp(tag, "provider")))
+        info->microg_components = true;
     if (!strcmp(tag, "manifest")) {
         for (i = 0; i < nattrs; i++) {
             if (!attrs[i].id && !strcmp(attrs[i].name, "package")) mg_strlcpy(info->package, attrs[i].text, sizeof(info->package));
@@ -446,6 +450,9 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
                 info->split_required = true;
             }
         }
+    } else if (!c->in_application && !strcmp(tag, "uses-feature") && name &&
+               !strcmp(name->text, "android.hardware.gamepad")) {
+        info->declares_gamepad = true;
     } else if (!strcmp(tag, "uses-sdk")) {
         for (i = 0; i < nattrs; i++) {
             if (attrs[i].id == ATTR_MIN_SDK) info->min_sdk = (int)attrs[i].data;
@@ -1016,6 +1023,14 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     else if (v5) strcpy(info->abi, "armeabi");
 #else
     if (v7) strcpy(info->abi, MG_GUEST_ABI);
+#if MG_ARCH_X86_64
+    /* (Only where this package has the ARM64 translator, MEGLER_ARM64_RUNTIME_DLL: elsewhere an app with ARM64 code alone
+     * is one with no x86_64 code, said as ever, not one waiting for a translator Megler's releases never carry.) */
+    if (!v7 && !info->split[0] && mg_arm64_translation_available()) {
+        for (i = 0; i < info->nabis; i++)
+            if (!strcmp(info->abis[i], "arm64-v8a")) info->arm64_fallback = true;
+    }
+#endif
     (void)v5;
 #endif
     for (i = 0; i < nbundle_abis; i++) abi_add(info, bundle_abis[i]);
@@ -1195,7 +1210,9 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
         info->runnable = false;
 #if !MG_APK_ABI_ARM
         (void)any64;
-        if (in_parts)
+        if (info->arm64_fallback && mg_arm64_translation_available())
+            mg_strlcpy(info->reason, "ARM64 package. Launch requires a supported translated Android runtime.", sizeof(info->reason));
+        else if (in_parts)
             snprintf(info->reason, sizeof(info->reason), "This app has no %s code: the bundle it came in has native code for %s only. This Megler runs its own processor's code and translates no other's; look for a version of the app built for %s.",
                      MG_GUEST_ABI, others[0] ? others : info->abis[0], MG_GUEST_ABI);
         else
@@ -1203,10 +1220,10 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
                      MG_GUEST_ABI, others[0] ? others : info->abis[0], MG_GUEST_ABI);
 #else
         if (in_parts)
-            snprintf(info->reason, sizeof(info->reason), "This app has no 32-bit ARM code: the bundle it came in has native code for %s only. Windows 10 Mobile is a 32-bit system and cannot run it; look for a version of the app that still includes armeabi-v7a.",
+            snprintf(info->reason, sizeof(info->reason), "This app has no 32-bit ARM code: the bundle it came in has native code for %s only. " MG_SYSTEM_32BIT " and cannot run it; look for a version of the app that still includes armeabi-v7a.",
                      others[0] ? others : info->abis[0]);
         else
-            snprintf(info->reason, sizeof(info->reason), "This APK has no 32-bit ARM code (only %s). Windows 10 Mobile is a 32-bit system and cannot run it; look for a version of the app that still includes armeabi-v7a.",
+            snprintf(info->reason, sizeof(info->reason), "This APK has no 32-bit ARM code (only %s). " MG_SYSTEM_32BIT " and cannot run it; look for a version of the app that still includes armeabi-v7a.",
                      any64 ? "arm64-v8a" : info->abis[0]);
 #endif
     } else if (!info->supported) {
@@ -1339,6 +1356,7 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
             free(zips[nz]);
             continue;
         }
+        info->declares_gamepad |= part->declares_gamepad;
         info->split_feature[info->nsplits] = part->feature_split;
         mg_strlcpy(info->splits[info->nsplits++], part->split, sizeof(info->splits[0]));
         /*
@@ -1784,18 +1802,25 @@ static char *report(const char *apk_path, char *const *splits, int nsplits, cons
         mg_jkey(&j, "abi", false);
         mg_jstr(&j, info->abi);
     }
+    if (info->arm64_fallback) {
+        mg_jkey(&j, "arm64Fallback", false);
+        mg_jraw(&j, "true");
+    }
     mg_jkey(&j, "engine", false);
     mg_jstr(&j, info->engine);
     mg_jkey(&j, "supported", false);
     mg_jraw(&j, info->supported ? "true" : "false");
     /* Google Play services that are microG's: the shell keeps them apart from Google's own, each app taking the one it is set to. */
     /* (And a microG of another name, ReVanced's MicroG RE, app.revanced.android.gms: the shell hosts it for the apps that ask for it.) */
-    if (mg_apk_gms_name(info->package) && mg_apk_is_microg(apk_path)) {
+    /* (Its files under org/microg/, or the components of its manifest: MicroG RE 6.1.4 has no such file.) */
+    if (mg_apk_gms_name(info->package) && (info->microg_components || mg_apk_is_microg(apk_path))) {
         mg_jkey(&j, "microg", false);
         mg_jraw(&j, "true");
     }
     mg_jkey(&j, "activity", false);
     mg_jstr(&j, info->activity);
+    mg_jkey(&j, "gamepad", false);
+    mg_jraw(&j, info->declares_gamepad ? "true" : "false");
     mg_jkey(&j, "orientation", false);
     mg_jstr(&j, info->orientation == MG_APK_LANDSCAPE ? "landscape" : info->orientation == MG_APK_PORTRAIT ? "portrait" : "unspecified");
     if (info->native_library[0]) {

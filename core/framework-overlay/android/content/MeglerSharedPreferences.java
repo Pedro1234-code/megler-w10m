@@ -16,7 +16,13 @@
 //
 // And a null key is kept, as Android keeps it: writing the file ended in a NullPointerException with one in the map, at every
 // write from then on, so nothing the app saved afterwards reached the file (Lemana PRO: the InAppStory SDK puts a value under
-// a null key). Everything else is the original's.
+// a null key). And the file is written outside the lock the getters take (save).
+//
+// And a commit that changes nothing writes nothing, as Android's (changesMade), and the file is written through a buffer of
+// its own, its escapes made as it goes: every line was a few strings joined and replaced, VK's 112 KB file a megabyte of
+// garbage at each of its commits, some twenty a second while its music played -- a collection every few seconds, and
+// ExoPlayer's track ran dry in each. How often a file is written is said every 10 s it was written often ("preferences:").
+// Everything else is the original's.
 package android.content;
 
 import java.io.*;
@@ -117,39 +123,108 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         case 'S': { HashSet<String> set = new HashSet<>(); for (String p : v.split("\u0001", -1)) if (!p.isEmpty()) set.add(unesc(p)); map.put(k, set); break; }
         }
     }
-    private synchronized boolean save() {
-        file.getParentFile().mkdirs();
-        if (shared) {
-            // What the file holds now, this process's changes on it: another process's settings stay as it wrote them.
-            HashMap<String, Object> now = new HashMap<>();
-            read(now);
-            overlayUnwritten(now);
-            map.clear();
-            map.putAll(now);
-        }
-        File next = shared ? new File(file.getPath() + "." + android.os.Process.myPid() + ".new") : written();
-        if (!write(next) || !next.renameTo(file)) { next.delete(); return false; }
-        unwrittenPuts.clear();
-        unwrittenRemoves.clear();
-        unwrittenClear = false;
-        see();
-        return true;
-    }
-    private boolean write(File to) {
-        try (FileOutputStream out = new FileOutputStream(to); Writer w = new OutputStreamWriter(out, "UTF-8")) {
-            for (Map.Entry<String, Object> e : map.entrySet()) {
-                Object v = e.getValue(); String k = e.getKey() == null ? NULL_KEY : esc(e.getKey()).replace(" ", "\\ ");
-                if (v instanceof String) w.write("s " + k + " " + esc((String) v) + "\n");
-                else if (v instanceof Integer) w.write("i " + k + " " + v + "\n");
-                else if (v instanceof Long) w.write("l " + k + " " + v + "\n");
-                else if (v instanceof Float) w.write("f " + k + " " + v + "\n");
-                else if (v instanceof Boolean) w.write("b " + k + " " + v + "\n");
-                else if (v instanceof Set) { StringBuilder b = new StringBuilder(); for (Object o : (Set<?>) v) b.append(esc(String.valueOf(o))).append('\u0001'); w.write("S " + k + " " + b + "\n"); }
+    /*
+     * The file written from a copy of the map taken under the preferences' lock, outside it, as Android's SharedPreferencesImpl
+     * writes (its writing lock is not the lock the getters take): writes take turns on a lock of their own. The whole write and
+     * its sync were done holding the getters' lock, and TikTok Lite's main thread waited 5 to 10 s for a getString while a
+     * background apply() synced a large file on a slow phone (report #67).
+     */
+    private final Object writing = new Object();
+    /* The changes made in memory, counted, and how many of them the file has: a write that finds the file has them all
+       (an apply() whose changes a commit() wrote meanwhile) writes nothing, as Android's skips a write of an older state. */
+    private long changes, written = -1;
+    private boolean save() {
+        synchronized (writing) {
+            HashMap<String, Object> snapshot;
+            long taken;
+            synchronized (this) {
+                if (!shared && changes == written && file.exists()) return true;
+                file.getParentFile().mkdirs();
+                if (shared) {
+                    // What the file holds now, this process's changes on it: another process's settings stay as it wrote them.
+                    HashMap<String, Object> now = new HashMap<>();
+                    read(now);
+                    overlayUnwritten(now);
+                    map.clear();
+                    map.putAll(now);
+                }
+                snapshot = new HashMap<>(map);
+                taken = changes;
             }
+            File next = shared ? new File(file.getPath() + "." + android.os.Process.myPid() + ".new") : written();
+            if (!write(next, snapshot) || !next.renameTo(file)) { next.delete(); return false; }
+            synchronized (this) {
+                // (Changes made while it was written stay unwritten: the next write puts them on the file.)
+                if (changes == taken) {
+                    unwrittenPuts.clear();
+                    unwrittenRemoves.clear();
+                    unwrittenClear = false;
+                }
+                written = taken;
+                see();
+            }
+            return true;
+        }
+    }
+    /* The lines as they go, through a buffer of chars of its own: what esc() and the key's "\\ " make, without a string a line. */
+    private static final class Lines {
+        private final Writer w;
+        private final char[] buf = new char[8192];
+        private int at;
+        private long chars;
+        Lines(Writer w) { this.w = w; }
+        void put(char c) throws IOException { if (at == buf.length) flush(); buf[at++] = c; }
+        void put(String s) throws IOException { for (int i = 0, n = s.length(); i < n; i++) put(s.charAt(i)); }
+        /* As esc(s), and a space as "\\ " too for a key. */
+        void esc(String s, boolean key) throws IOException {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (c == '\\') { put('\\'); put('\\'); }
+                else if (c == '\n') { put('\\'); put('n'); }
+                else if (c == ' ' && key) { put('\\'); put(' '); }
+                else put(c);
+            }
+        }
+        void flush() throws IOException { chars += at; w.write(buf, 0, at); at = 0; }
+    }
+    private boolean write(File to, HashMap<String, Object> map) {
+        try (FileOutputStream out = new FileOutputStream(to); Writer w = new OutputStreamWriter(out, "UTF-8")) {
+            Lines l = new Lines(w);
+            for (Map.Entry<String, Object> e : map.entrySet()) {
+                Object v = e.getValue();
+                char t = v instanceof String ? 's' : v instanceof Integer ? 'i' : v instanceof Long ? 'l' : v instanceof Float ? 'f' : v instanceof Boolean ? 'b' : v instanceof Set ? 'S' : 0;
+                if (t == 0) continue;
+                l.put(t);
+                l.put(' ');
+                if (e.getKey() == null) l.put(NULL_KEY); else l.esc(e.getKey(), true);
+                l.put(' ');
+                if (t == 's') l.esc((String) v, false);
+                else if (t == 'S') { for (Object o : (Set<?>) v) { l.esc(String.valueOf(o), false); l.put('\u0001'); } }
+                else l.put(String.valueOf(v));
+                l.put('\n');
+            }
+            l.flush();
             w.flush();
             out.getFD().sync();
+            said(l.chars);
             return true;
         } catch (IOException e) { return false; }
+    }
+    /* How often the file is written: said every 10 s in which it was written 20 times or more. */
+    private long saidAt, saidChars;
+    private int saidWrites, saidUnchanged;
+    private synchronized void said(long chars) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (saidAt == 0) saidAt = now;
+        saidWrites++;
+        saidChars += chars;
+        if (now - saidAt < 10000) return;
+        if (saidWrites >= 20)
+            android.util.Log.i("Megler", "preferences: " + file.getName() + " written " + saidWrites + " times in " + (now - saidAt) / 1000 + " s, "
+                + saidChars / saidWrites / 1024 + " KB each; " + saidUnchanged + " commits changed nothing and wrote nothing");
+        saidAt = now;
+        saidWrites = saidUnchanged = 0;
+        saidChars = 0;
     }
     public synchronized Map<String, ?> getAll() { refresh(); return new HashMap<>(map); }
     public synchronized String getString(String k, String d) { refresh(); Object v = map.get(k); return v instanceof String ? (String) v : d; }
@@ -172,12 +247,16 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         ArrayList<String> changed = new ArrayList<>();
         synchronized (this) {
             refresh();
-            if (clear && !map.isEmpty()) map.clear();
+            boolean made = clear && !map.isEmpty();
+            if (made) map.clear();
             for (String k : removes) if (map.remove(k) != null) changed.add(k);
             for (Map.Entry<String, Object> e : puts.entrySet()) {
                 Object old = e.getValue() == null ? map.remove(e.getKey()) : map.put(e.getKey(), e.getValue());
                 if (!Objects.equals(old, e.getValue())) changed.add(e.getKey());
             }
+            /* (Changed nothing: the file has it already, and a write of it is left out -- save -- as Android's changesMade.) */
+            if (made || !changed.isEmpty()) changes++;
+            else saidUnchanged++;
             if (shared) {
                 if (clear) { unwrittenClear = true; unwrittenPuts.clear(); unwrittenRemoves.clear(); }
                 for (String k : removes) { unwrittenPuts.remove(k); unwrittenRemoves.add(k); }

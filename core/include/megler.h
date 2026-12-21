@@ -43,9 +43,26 @@ extern "C" {
 #elif defined(MG_CORE_ELF)
 #define MEGLER_API __attribute__((visibility("default")))
 #define MEGLER_CB
+#elif defined(MG_HOST_ANDROID)
+/* (On an Android device the core and the shell's native half are one library, libmegler.so, its API what it exports
+   besides the shell's JNI: docs/ANDROID.md.) */
+#define MEGLER_API __attribute__((visibility("default")))
+#define MEGLER_CB
 #else
 #define MEGLER_API
 #define MEGLER_CB
+#endif
+
+/*
+ * A 64-bit member of a structure the shell and the core share, at the place AAPCS gives it (an offset that is a multiple
+ * of 8). On iOS the core is built to AAPCS and the shell to Apple's convention, which puts such a member at the next
+ * multiple of 4 (docs/IOS-ABI.md; tools/ios-check-api-layout.sh checks every structure here). Elsewhere it changes
+ * nothing.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+#define MEGLER_ALIGN8 __attribute__((aligned(8)))
+#else
+#define MEGLER_ALIGN8
 #endif
 
 /* ------------------------------------------------------------------ setup */
@@ -83,6 +100,12 @@ typedef struct megler_config {
  */
 MEGLER_API bool megler_init(const megler_config *config);
 MEGLER_API const char *megler_version(void);
+/*
+ * Where EGL and OpenGL ES come from, by name, instead of ANGLE's DLLs: iOS has no EGL, and the shell makes one of EAGL
+ * (app/ios/MGEGL.m). Call before megler_run. The window host's acquire_target then returns what that EGL's
+ * eglCreatePbufferFromClientBuffer takes for EGL_D3D_TEXTURE_ANGLE (on iOS, a CAEAGLLayer), and present shows it.
+ */
+MEGLER_API void megler_set_gl_provider(void *(*resolve)(const char *name));
 MEGLER_API void megler_free(void *p);
 
 /* ------------------------------------------------------------------- APKs */
@@ -398,13 +421,56 @@ typedef struct megler_window_host {
  *           MEGLER_AUDIO_ROUTE_SPEAKER on speaker (setSpeakerphoneOn, setCommunicationDevice). Called on the app's threads
  *           when it changes. May be left NULL.
  */
+/*
+ *   volume  an app set Android's media volume (AudioManager.setStreamVolume or adjustStreamVolume: a video player's swipe,
+ *           Android's Settings' slider), which is Windows' (megler_set_media_volume): Windows' volume to `level`, 0 to 1
+ *           as Windows' own slider has it, and `mute` 1 muted, 0 unmuted, -1 left as it is. Asked only while
+ *           megler_set_media_volume said Windows lets it be set. True when Windows took it; Windows' word of the change
+ *           comes back through megler_set_media_volume as any other. Called on the app's threads. May be left NULL.
+ */
 enum { MEGLER_AUDIO_ROUTE_DEFAULT = 0, MEGLER_AUDIO_ROUTE_EARPIECE = 1, MEGLER_AUDIO_ROUTE_SPEAKER = 2 };
 typedef struct megler_audio_host {
     void *user;
     bool (MEGLER_CB *open)(void *user, int rate);
     void (MEGLER_CB *write)(void *user, const int16_t *samples, int frames);
     void (MEGLER_CB *route)(void *user, int route);
+    bool (MEGLER_CB *volume)(void *user, float level, int mute);
 } megler_audio_host;
+
+/*
+ * Where the phone's sound goes now: the output Windows plays to by default (its default render endpoint), in Android's
+ * words, so that an app hears of it as Android tells it -- AudioManager.getDevices and isWiredHeadsetOn, an
+ * AudioDeviceCallback, the sticky ACTION_HEADSET_PLUG, ACTION_AUDIO_BECOMING_NOISY as headphones go (a music app pauses
+ * on it), AudioTrack's and AAudio's routed device. `type` is Android's AudioDeviceInfo.TYPE_*, the ones below; any other
+ * is the loudspeaker. `name` is the endpoint's as Windows names it (UTF-8; NULL or empty: none), told for an output that
+ * is not the phone's own. Any thread, any time, also before an app starts; until it is said, the loudspeaker. The same
+ * again is no news.
+ */
+enum {
+    MEGLER_AUDIO_OUT_SPEAKER = 2,          /* TYPE_BUILTIN_SPEAKER: the phone's own, or a PC's speakers */
+    MEGLER_AUDIO_OUT_WIRED_HEADSET = 3,    /* TYPE_WIRED_HEADSET: headphones with a microphone in the jack */
+    MEGLER_AUDIO_OUT_WIRED_HEADPHONES = 4, /* TYPE_WIRED_HEADPHONES */
+    MEGLER_AUDIO_OUT_LINE = 5,             /* TYPE_LINE_ANALOG */
+    MEGLER_AUDIO_OUT_BLUETOOTH_SCO = 7,    /* TYPE_BLUETOOTH_SCO: a Bluetooth headset's hands-free profile */
+    MEGLER_AUDIO_OUT_BLUETOOTH_A2DP = 8,   /* TYPE_BLUETOOTH_A2DP: Bluetooth headphones or a speaker, for music */
+    MEGLER_AUDIO_OUT_HDMI = 9,             /* TYPE_HDMI: a display's sound */
+    MEGLER_AUDIO_OUT_USB_DEVICE = 11,      /* TYPE_USB_DEVICE */
+    MEGLER_AUDIO_OUT_USB_HEADSET = 22,     /* TYPE_USB_HEADSET */
+};
+MEGLER_API void megler_set_audio_output(int type, const char *name);
+
+/*
+ * Windows' volume, which is Android's media volume: what an app reads (AudioManager.getStreamVolume of STREAM_MUSIC and of
+ * the streams Android keeps with it, the speech's and accessibility's), what its controls show, and what an app sets
+ * (megler_audio_host.volume). `level` is where Windows' volume stands, 0 to 1 as Windows' own slider shows it -- a PC's
+ * default output's master volume, the phone's Media + apps volume; `muted` whether Windows has it muted; `settable` whether
+ * Windows lets an app set it. A `level` below 0: Windows' volume cannot be followed here, and Android's media volume is
+ * then each app's own, at its highest as the app starts and kept by no other. Any thread, any time, also before an app
+ * starts; until it is said, not followed. The same again is no news; each change is told to the app as Android tells it
+ * (VOLUME_CHANGED_ACTION, its media sessions' controllers), and the media streams are no quieter in the app's own mixer than
+ * Windows has them, so that the volume is not taken off twice.
+ */
+MEGLER_API void megler_set_media_volume(float level, bool muted, bool settable);
 
 /*
  * Films. An app that plays a video file hands it to Android's decoders; here
@@ -504,8 +570,21 @@ typedef struct megler_media_host {
  *                 the decoder holds back; the next sample starts afresh (the
  *                 app has sought to a key frame).
  *   close         the decoder is done with.
+ *   limits        optional: how large and how fast the pictures of a kind's
+ *                 decoder (H.264, H.265) may be on this device, as a phone's
+ *                 media_codecs.xml says it for its own: true with *limits
+ *                 filled, false when the shell cannot say. `max_width` x
+ *                 `max_height` is the largest picture, the longer side first
+ *                 (a picture the other way up is as good), and `max_rate` the
+ *                 frames a second at that size; `hardware` whether that is the
+ *                 graphics processor's decoder (DXVA) rather than one in
+ *                 software. Asked once for each kind, when an app first lists
+ *                 the decoders (MediaCodecList's VideoCapabilities and the
+ *                 levels it gives each profile). Without it, or where it says
+ *                 false, the layer says 1920 x 1088 at 30, which every phone
+ *                 Megler runs on decodes.
  *
- *   reorder       how many places early a picture may come out of
+ *   reorder      how many places early a picture may come out of
  *                 pull_picture: 0 when it hands them out in display order, as
  *                 Media Foundation's decoders do. Otherwise the layer holds
  *                 that many back and puts them in order by their times (a
@@ -560,7 +639,7 @@ typedef struct megler_codec_picture {
     int stride, chroma_stride;
     int matrix;
     bool full_range;
-    int64_t time_us;
+    int64_t time_us MEGLER_ALIGN8;
 } megler_codec_picture;
 
 typedef struct megler_codec_sound {
@@ -568,6 +647,12 @@ typedef struct megler_codec_sound {
     int frames, sample_rate, channels;
     int64_t time_us;
 } megler_codec_sound;
+
+typedef struct megler_codec_limits {
+    int max_width, max_height;         /* the largest picture, the longer side first */
+    int max_rate;                      /* frames a second at that size */
+    bool hardware;                     /* the graphics processor's decoder (DXVA) */
+} megler_codec_limits;
 
 typedef struct megler_codec_host {
     void *user;
@@ -583,6 +668,7 @@ typedef struct megler_codec_host {
     void (MEGLER_CB *close)(void *user, void *codec);
     bool (MEGLER_CB *read_picture)(void *user, void *picture, megler_codec_picture *out);
     int (MEGLER_CB *show_picture)(void *user, void *picture, int texture_id);
+    bool (MEGLER_CB *limits)(void *user, int kind, megler_codec_limits *limits);
 } megler_codec_host;
 
 /*
@@ -1087,6 +1173,27 @@ typedef struct megler_storage_host {
  *      17 LIGHTEN   S*(1-Da) + D*(1-Sa) + max(S*Da, D*Sa)
  *      18 MULTIPLY  S*(1-Da) + D*(1-Sa) + S*D
  *
+ *   And Android's BlendModes past those (API 29), given to a shell whose
+ *   blend_max (below) says it draws them -- to any other they are 3: for
+ *   each colour channel, Sc and Dc being S's and D's colours unpremultiplied,
+ *
+ *       S*(1-Da) + D*(1-Sa) + Sa*Da*B(Sc, Dc),  the alpha Sa + Da - Sa*Da,
+ *
+ *   B being the W3C's (Compositing and Blending, its separable and
+ *   non-separable modes) and Skia's:
+ *
+ *      19 COLOR_DODGE  Dc == 0 ? 0 : Sc == 1 ? 1 : min(1, Dc/(1-Sc))
+ *      20 COLOR_BURN   Dc == 1 ? 1 : Sc == 0 ? 0 : 1 - min(1, (1-Dc)/Sc)
+ *      21 HARD_LIGHT   Sc <= 0.5 ? 2*Sc*Dc : 1 - 2*(1-Sc)*(1-Dc)
+ *      22 SOFT_LIGHT   Sc <= 0.5 ? Dc - (1-2*Sc)*Dc*(1-Dc)
+ *                                : Dc + (2*Sc-1)*(F(Dc) - Dc), F(x) = x <= 0.25 ? ((16x-12)x+4)x : sqrt(x)
+ *      23 DIFFERENCE   |Sc - Dc|
+ *      24 EXCLUSION    Sc + Dc - 2*Sc*Dc
+ *      25 HUE          SetLum(SetSat(Sc, Sat(Dc)), Lum(Dc))   (the W3C's Lum, Sat, SetLum, SetSat:
+ *      26 SATURATION   SetLum(SetSat(Dc, Sat(Sc)), Lum(Dc))    Lum is 0.3 R + 0.59 G + 0.11 B; these
+ *      27 COLOR        SetLum(Sc, Lum(Dc))                     four take the three channels together)
+ *      28 LUMINOSITY   SetLum(Dc, Lum(Sc))
+ *
  *   Each is for every channel, the alpha too (with Sa for S and Da for D;
  *   the last four then all come to Sa + Da - Sa*Da). 18 is Android's
  *   BlendMode.MULTIPLY, which is not PorterDuff.Mode.MULTIPLY: that one is
@@ -1387,7 +1494,10 @@ enum {
     MEGLER_GFX_BLEND_CLEAR = 0, MEGLER_GFX_BLEND_SRC = 1, MEGLER_GFX_BLEND_DST = 2, MEGLER_GFX_BLEND_SRC_OVER = 3, MEGLER_GFX_BLEND_DST_OVER = 4,
     MEGLER_GFX_BLEND_SRC_IN = 5, MEGLER_GFX_BLEND_DST_IN = 6, MEGLER_GFX_BLEND_SRC_OUT = 7, MEGLER_GFX_BLEND_DST_OUT = 8, MEGLER_GFX_BLEND_SRC_ATOP = 9,
     MEGLER_GFX_BLEND_DST_ATOP = 10, MEGLER_GFX_BLEND_XOR = 11, MEGLER_GFX_BLEND_PLUS = 12, MEGLER_GFX_BLEND_MODULATE = 13, MEGLER_GFX_BLEND_SCREEN = 14,
-    MEGLER_GFX_BLEND_OVERLAY = 15, MEGLER_GFX_BLEND_DARKEN = 16, MEGLER_GFX_BLEND_LIGHTEN = 17, MEGLER_GFX_BLEND_MULTIPLY = 18
+    MEGLER_GFX_BLEND_OVERLAY = 15, MEGLER_GFX_BLEND_DARKEN = 16, MEGLER_GFX_BLEND_LIGHTEN = 17, MEGLER_GFX_BLEND_MULTIPLY = 18,
+    MEGLER_GFX_BLEND_COLOR_DODGE = 19, MEGLER_GFX_BLEND_COLOR_BURN = 20, MEGLER_GFX_BLEND_HARD_LIGHT = 21, MEGLER_GFX_BLEND_SOFT_LIGHT = 22,
+    MEGLER_GFX_BLEND_DIFFERENCE = 23, MEGLER_GFX_BLEND_EXCLUSION = 24, MEGLER_GFX_BLEND_HUE = 25, MEGLER_GFX_BLEND_SATURATION = 26,
+    MEGLER_GFX_BLEND_COLOR = 27, MEGLER_GFX_BLEND_LUMINOSITY = 28
 };
 enum { MEGLER_GFX_PATH_MOVE = 0, MEGLER_GFX_PATH_LINE = 1, MEGLER_GFX_PATH_QUAD = 2, MEGLER_GFX_PATH_CUBIC = 3, MEGLER_GFX_PATH_CLOSE = 4 };
 enum { MEGLER_GFX_WINDING = 0, MEGLER_GFX_EVEN_ODD = 1 };
@@ -1502,6 +1612,13 @@ typedef struct megler_gfx_host {
        (three), so a texture is drawn into again two frames after it came. False: the shell cannot, and from then on the frames
        are read back and handed to present_pixels. On the thread that swapped. NULL: always read back. */
     bool (MEGLER_CB *window_frame)(void *user, void *share_handle, int width, int height);
+    /*
+     * The highest MEGLER_GFX_BLEND_* number the shell draws, for a paint's blend and colour filter, a layer's and
+     * draw_color's: MEGLER_GFX_BLEND_LUMINOSITY (28) for all of Android's BlendModes. 0, as a shell made before them
+     * leaves it, is MULTIPLY's 18: the BlendModes past it (VK's frosted text fields and buttons, API 29) are SRC_OVER to
+     * that shell, and a plain colour's colour filter of one of them is done by the core either way.
+     */
+    int blend_max;
 } megler_gfx_host;
 
 /*
@@ -1569,10 +1686,15 @@ enum {
 enum { MEGLER_ENTER_DONE = 0, MEGLER_ENTER_NEWLINE, MEGLER_ENTER_GO, MEGLER_ENTER_SEARCH, MEGLER_ENTER_SEND, MEGLER_ENTER_NEXT, MEGLER_ENTER_PREVIOUS };
 enum { MEGLER_TEXT_BACKSPACE = 1, MEGLER_TEXT_ENTER, MEGLER_TEXT_DELETE, MEGLER_TEXT_LEFT, MEGLER_TEXT_RIGHT, MEGLER_TEXT_UP, MEGLER_TEXT_DOWN, MEGLER_TEXT_HOME, MEGLER_TEXT_END };
 
+/* Called on the requesting thread, before read_clipboard returns. Zero length means
+ * no text. On host failure omit the call so the core can use its local clip. */
+typedef void (MEGLER_CB *megler_clipboard_result)(void *context, const uint16_t *text, int length);
 typedef struct megler_keyboard_host {
     void *user;
     void (MEGLER_CB *show)(void *user, int kind, int flags, int enter);
     void (MEGLER_CB *hide)(void *user);
+    void (MEGLER_CB *write_clipboard)(void *user, const uint16_t *text, int length);
+    void (MEGLER_CB *read_clipboard)(void *user, megler_clipboard_result result, void *context);
 } megler_keyboard_host;
 
 /*
@@ -1718,8 +1840,22 @@ typedef struct megler_display_host {
  *                for Allow this once, 0 for anything else. It comes on a thread of the adb daemon's that waits for the answer,
  *                one question at a time; only while USB debugging is on (Settings.Global's adb_enabled). Left NULL: every new
  *                key is refused.
+ *   background_app  Another app the phone has, started out of sight for a request of this one's, as Android starts a process
+ *                for a service another app binds (docs/PLAY-LICENSING.md: the Play Store, for an app's licence check or its
+ *                feature modules). `request` is megler.PlayLicensing's or megler.PlaySplits' word, which the shell of that app
+ *                hands to its megler_start_activity with MEGLER_BACKGROUND_PREFIX before it: the app starts no activity for
+ *                it, and shows nothing. `what`: MEGLER_BACKGROUND_START, the app started (Windows: an app service connection to its package,
+ *                which Windows runs in the background, no window, while the connection is open) -- 1 when the shell is about
+ *                it, 0 when it cannot be (no such package, no way here); MEGLER_BACKGROUND_STATE, how that start stands:
+ *                MEGLER_BACKGROUND_OPENING, _OPEN (the app took the request), _FAILED (refused, or the connection lost before
+ *                it was closed: the app is not to be had now) or _NONE; MEGLER_BACKGROUND_END, the connection closed (the app's
+ *                process ends then, if it was started for this), 0. Keyed by the package and the request. Any thread; returns
+ *                at once. Left NULL: no app is started so (START answers 0).
  */
 enum { MEGLER_PERMISSION_UNDECIDED = 0, MEGLER_PERMISSION_GRANTED = 1, MEGLER_PERMISSION_DENIED = 2, MEGLER_PERMISSION_DENIED_FIXED = 3 };
+enum { MEGLER_BACKGROUND_END = 0, MEGLER_BACKGROUND_START = 1, MEGLER_BACKGROUND_STATE = 2 };
+enum { MEGLER_BACKGROUND_FAILED = -1, MEGLER_BACKGROUND_NONE = 0, MEGLER_BACKGROUND_OPENING = 1, MEGLER_BACKGROUND_OPEN = 2 };
+#define MEGLER_BACKGROUND_PREFIX "megler.background:"
 
 /*
  * A request for the phone's picker or camera (megler_system_host.pick), made by the framework (megler.Pickers):
@@ -1782,6 +1918,7 @@ typedef struct megler_system_host {
     int (MEGLER_CB *permission)(void *user, const char *group, bool ask);
     bool (MEGLER_CB *pick)(void *user, const megler_pick_request *request);
     int (MEGLER_CB *adb_key)(void *user, const char *fingerprint, const char *comment);
+    int (MEGLER_CB *background_app)(void *user, const char *package, const char *request, int what);
 } megler_system_host;
 
 /*
@@ -2136,9 +2273,12 @@ MEGLER_API void megler_bluetooth_push(const megler_bluetooth_event *event);
  *                be made (the state is not ON, or Windows' scan failed). *time_ns: when Windows' report was made,
  *                nanoseconds since 1970 (UTC). It waits for Windows' scan, a few seconds at most; the core asks no more often
  *                than every ten seconds.
- *   connection(out)  the network the phone is connected to by Wi-Fi: true, with as much of it as Windows says (its SSID; its
- *                BSSID, signal, channel and security where the last scan heard an access point of that SSID, the strongest
- *                such); false when the phone is not on Wi-Fi. May be NULL.
+ *   connection(out)  the network the phone is connected to by Wi-Fi: true, with as much of it as Windows says -- its SSID; the
+ *                access point it is associated with, its BSSID, physical layer, signal and the link's rates (rx_mbps, tx_mbps)
+ *                as Windows' WLAN service has the connection, and its channel and security as the last scan heard that BSSID
+ *                (where Windows does not say the association: the access point of that SSID the scan heard with the
+ *                connection's signal bars, the strongest such, and the adapter's speeds); false when the phone is not on
+ *                Wi-Fi. May be NULL.
  *   join(ssid, ssid_size, password)  the phone joined to that network, as Android's WifiManager.connect asks it (Android's
  *                Settings' Wi-Fi: a network tapped, its password given): Windows' WiFiAdapter.ConnectAsync with the network of
  *                that SSID the last scan heard (the strongest), the password where one is given (NULL for none: an open
@@ -2173,7 +2313,7 @@ enum {
 enum {
     MEGLER_WIFI_PHY_UNKNOWN = 0, MEGLER_WIFI_PHY_FHSS = 1, MEGLER_WIFI_PHY_DSSS = 2, MEGLER_WIFI_PHY_IR = 3, MEGLER_WIFI_PHY_OFDM = 4,
     MEGLER_WIFI_PHY_HRDSSS = 5, MEGLER_WIFI_PHY_ERP = 6, MEGLER_WIFI_PHY_HT = 7, MEGLER_WIFI_PHY_VHT = 8, MEGLER_WIFI_PHY_DMG = 9,
-    MEGLER_WIFI_PHY_HE = 10
+    MEGLER_WIFI_PHY_HE = 10, MEGLER_WIFI_PHY_EHT = 11
 };
 
 typedef struct megler_wifi_network {
@@ -2185,6 +2325,7 @@ typedef struct megler_wifi_network {
     int security;           /* MEGLER_WIFI_SECURITY(auth, cipher) */
     int phy;                /* MEGLER_WIFI_PHY_* */
     int adhoc;              /* 1 for an ad hoc network (IBSS), 0 for an access point's */
+    int rx_mbps, tx_mbps;   /* the connection's link rates (connection() only); 0 where not known */
 } megler_wifi_network;
 
 typedef struct megler_wifi_host {
@@ -2415,7 +2556,8 @@ typedef struct megler_run_config {
      * libgallium_wgl.dll. Where Mesa cannot be had -- its DLLs not there or not loaded, a graphics processor that is not an
      * Adreno, its display not made or not initialized -- the app draws with ANGLE, and the log says why in one line ("egl:
      * Mesa's freedreno was asked for, ANGLE instead: ..."). Taken at megler_run, before anything of OpenGL ES is loaded: a
-     * process has one of them. megler_gles says which it came to.
+     * process has one of them. "mesa-d3d12" selects the packaged experimental Gallium D3D12 driver on Xbox.
+     * megler_gles reports "mesa" for either Mesa driver.
      */
     const char *gles;
     /* The app has ended: by its own exit (status), by a crash (reason names it), or by megler_stop. Called once, from any thread. */
@@ -2464,11 +2606,80 @@ MEGLER_API bool megler_dump_module(const char *module, const char *path);
  * and on this one, Thumb and ARM: a probe, said in `out` and in the log. True when one stopped.
  */
 MEGLER_API bool megler_probe_breakpoints(char *out, size_t size);
+/*
+ * Where every thread of the app's is now, said in the log once: each Java thread's stack (its frames, the monitor it waits
+ * to enter, the object it waits on) and each guest thread's place (pc, lr, the ways back its stack holds). For an app that
+ * stands still, asked for while it does (the shell's flag ui-stacks-<n>): the flags trace-stacks and trace-native-stacks
+ * are read at the start. Said on a thread of the core's own; this returns at once.
+ */
+MEGLER_API void megler_say_stacks(void);
 
 /* Touch, in surface pixels with y down (after undoing the flip). phase: 0 down, 1 move, 2 up, 3 cancel. */
 MEGLER_API void megler_touch(int phase, int pointer_id, float x, float y);
 /* An Android key code (AKEYCODE_BACK is 4), pressed or released. */
 MEGLER_API void megler_key(int android_keycode, bool down);
+
+/* One Xbox-compatible controller. Low bits are the buttons below; zero with no axes clears all held input.
+ * Before megler_run only the connection bit is kept. Send snapshots from a single host input thread. */
+enum megler_gamepad_button {
+    MEGLER_PAD_MENU = 1u << 0, MEGLER_PAD_VIEW = 1u << 1,
+    MEGLER_PAD_A = 1u << 2, MEGLER_PAD_B = 1u << 3, MEGLER_PAD_X = 1u << 4, MEGLER_PAD_Y = 1u << 5,
+    MEGLER_PAD_UP = 1u << 6, MEGLER_PAD_DOWN = 1u << 7, MEGLER_PAD_LEFT = 1u << 8, MEGLER_PAD_RIGHT = 1u << 9,
+    MEGLER_PAD_LB = 1u << 10, MEGLER_PAD_RB = 1u << 11, MEGLER_PAD_LS = 1u << 12, MEGLER_PAD_RS = 1u << 13,
+    MEGLER_PAD_CONNECTED = 1u << 14
+};
+/* Stick/hat axes follow Android's convention (down is positive). Triggers range from 0 to 1. */
+MEGLER_API void megler_gamepad(unsigned buttons, float lx, float ly, float rx, float ry, float lt, float rt);
+typedef void (MEGLER_CB *megler_gamepad_request_fn)(void);
+MEGLER_API void megler_set_gamepad_request_host(megler_gamepad_request_fn notify);
+/* The same, from a keyboard, with Android's meta state of the moment (KeyEvent.META_*: Shift 0x41, Alt 0x12, Ctrl 0x3000...). */
+MEGLER_API void megler_key_meta(int android_keycode, bool down, int meta_state);
+/*
+ * A mouse over a Java app, in surface pixels with y down, as Android has a mouse (SOURCE_MOUSE, TOOL_TYPE_MOUSE):
+ *   MEGLER_MOUSE_HOVER   it moved with no button down: ACTION_HOVER_MOVE, ACTION_HOVER_ENTER before the first;
+ *   MEGLER_MOUSE_LEAVE   it left the app: ACTION_HOVER_EXIT;
+ *   MEGLER_MOUSE_WHEEL   its wheel turned `amount` notches at x, y, positive away from the user: ACTION_SCROLL, AXIS_VSCROLL;
+ *   MEGLER_MOUSE_HWHEEL  turned sideways, positive to the right: AXIS_HSCROLL;
+ *   MEGLER_MOUSE_BUTTONS the buttons held now are `amount` (MEGLER_BUTTON_*, Android's MotionEvent.BUTTON_* bits), at x, y:
+ *                        the first pressed is ACTION_HOVER_EXIT, ACTION_DOWN and ACTION_BUTTON_PRESS, the same buttons again
+ *                        a drag (ACTION_MOVE), another pressed or released ACTION_BUTTON_PRESS or _RELEASE, the last released
+ *                        ACTION_BUTTON_RELEASE and ACTION_UP; the right button opens a view's context menu or context click,
+ *                        and Back and Forward are also KEYCODE_BACK (the app's Back, as megler_key's) and KEYCODE_FORWARD.
+ * The shell sends a mouse's presses here rather than through megler_touch: with megler_touch they are a finger's.
+ * Any thread; returns at once. Nothing for an app that is not Java.
+ */
+enum { MEGLER_MOUSE_HOVER = 0, MEGLER_MOUSE_LEAVE = 1, MEGLER_MOUSE_WHEEL = 2, MEGLER_MOUSE_HWHEEL = 3, MEGLER_MOUSE_BUTTONS = 4 };
+enum { MEGLER_BUTTON_PRIMARY = 1, MEGLER_BUTTON_SECONDARY = 2, MEGLER_BUTTON_TERTIARY = 4, MEGLER_BUTTON_BACK = 8, MEGLER_BUTTON_FORWARD = 16 };
+MEGLER_API void megler_mouse(int what, float x, float y, float amount);
+/*
+ * The input devices the shell has, for Android's InputDevice list (InputDevice.getDeviceIds, InputManager's listeners): a
+ * hardware keyboard, a mouse, a game controller. `id` is the device's Android id, 2 or more, kept while it is there --
+ * MEGLER_DEVICE_ID_KEYBOARD and _MOUSE for the PC's (or a phone's Bluetooth) keyboard and mouse, a game controller's from
+ * MEGLER_DEVICE_ID_GAMEPADS on; `present` false takes it away. `name` (UTF-8, the system's name for it), `vendor` and
+ * `product` (USB or Bluetooth ids, 0 unknown) are what the app reads. A device said again with other values is changed.
+ * Kept by the core across runs: an app that starts later finds those said before. Any thread; returns at once.
+ */
+enum { MEGLER_DEVICE_KEYBOARD = 1, MEGLER_DEVICE_MOUSE = 2, MEGLER_DEVICE_GAMEPAD = 3 };
+enum { MEGLER_DEVICE_ID_KEYBOARD = 2, MEGLER_DEVICE_ID_MOUSE = 3, MEGLER_DEVICE_ID_GAMEPADS = 16 };
+MEGLER_API void megler_input_device(int id, int kind, bool present, const char *name, int vendor, int product);
+/*
+ * A key of a device said with megler_input_device, down or up, with Android's meta state: a game controller's buttons
+ * (KEYCODE_BUTTON_A 96 and the rest, KEYCODE_DPAD_* for a pad of buttons), a keyboard's keys (megler_key_meta is this with
+ * MEGLER_DEVICE_ID_KEYBOARD). A down while the key is down is its repeat (getRepeatCount, FLAG_LONG_PRESS at the first). A
+ * game controller's button the app leaves unhandled falls back as Android's Generic.kcm has it (B and Y Back, A, X and Start
+ * the D-pad's centre, Select and Mode Menu). Any thread; returns at once.
+ */
+MEGLER_API void megler_device_key(int device_id, int android_keycode, bool down, int meta_state);
+/*
+ * A game controller's sticks, triggers and hat as they are now, when one of them changed: MEGLER_GAMEPAD_AXES values in the
+ * order of MEGLER_AXIS_*, the sticks and the hat -1 to 1 (right and down positive), the triggers 0 to 1. The app has
+ * ACTION_MOVE of SOURCE_JOYSTICK with AXIS_X, _Y (left stick), _Z, _RZ (right stick), _LTRIGGER and _BRAKE, _RTRIGGER and
+ * _GAS, _HAT_X and _HAT_Y; one it leaves unhandled moves the focus as the D-pad's keys, as Android's ViewRootImpl does.
+ * Changes faster than the app takes them are merged into the last. Any thread; returns at once.
+ */
+enum { MEGLER_AXIS_X = 0, MEGLER_AXIS_Y, MEGLER_AXIS_Z, MEGLER_AXIS_RZ, MEGLER_AXIS_LTRIGGER, MEGLER_AXIS_RTRIGGER, MEGLER_AXIS_HAT_X,
+       MEGLER_AXIS_HAT_Y, MEGLER_GAMEPAD_AXES };
+MEGLER_API void megler_gamepad_axes(int device_id, const float *axes);
 /*
  * The phone's Back key for a Java app, pressed and released, and what the app did with it, waited for at most max_ms:
  *   MEGLER_BACK_TAKEN  the app took it: a page or a dialog went, it changed what it shows, or it showed nothing new within
@@ -2530,6 +2741,18 @@ MEGLER_API void megler_stop(void);
  */
 MEGLER_API void megler_start_activity(const char *activity_class);
 /*
+ * The app's own code compiled ahead of time, and nothing more of the app run (ART only: docs/ART-PLAN.md), as
+ * Android's installd has dex2oat compile an app when it is installed: the shell starts the app's package out of sight
+ * after it installs or updates it (the request "megler.Aot", player/PlayService.h) and calls this before the app is
+ * started. Where the app's runtime is ART, the core compiles the app's code where it is not compiled for this APK, boot
+ * image and framework yet, and calls `done` -- MEGLER_COMPILED, MEGLER_COMPILED_ALREADY, MEGLER_COMPILE_FAILED, or
+ * MEGLER_COMPILE_NONE where the app does not run on ART or has nothing to compile -- with a line that says how it went,
+ * on the core's thread, which then waits for the process to end: none of the app's own code runs. Any thread, once.
+ */
+enum { MEGLER_COMPILED = 0, MEGLER_COMPILED_ALREADY = 1, MEGLER_COMPILE_FAILED = 2, MEGLER_COMPILE_NONE = 3 };
+typedef void (MEGLER_CB *megler_compiled_fn)(void *user, int result, const char *said);
+MEGLER_API void megler_compile_ahead_only(megler_compiled_fn done, void *user);
+/*
  * Whether the app that has ended asked to be started again: its own process ended (Runtime.exit, System.exit,
  * Process.killProcess of its pid) with activities still to come, or with one of another of its processes on the screen --
  * ProcessPhoenix's way of restarting an app, its activity of ":phoenix" started and the main process ended. On Android that
@@ -2552,6 +2775,18 @@ MEGLER_API bool megler_ask_clear_data(const char *package);
 /* Whether such an ask waits for the app's next start: the shell forgets then what it keeps of the app's own, as Android's
    Clear storage does -- the user's answers to its permissions (player/PermissionHost.h). Needs megler_init. */
 MEGLER_API bool megler_clear_data_asked(const char *package);
+#if defined(MEGLER_INTEGRITY_TOOLS) && MEGLER_INTEGRITY_TOOLS
+/*
+ * The Integrity device profile a client package presents to Google Play's integrity checks (megler.IntegrityProfile): a file
+ * in the folder "integrity" of the shared storage (megler_init's storage_dir), read at the app's next start. `package` NULL
+ * sets the global default that every app without its own follows; otherwise it is that one app's. `name` NULL or empty clears
+ * the choice, "off" turns it off, else it is the name of a profile carried in the package under profiles/pif. At start the
+ * named profile is copied into the app's data as .pif-selected.json, which IntegrityProfile reads. Identity only (Build fields
+ * and properties, enough for BASIC), not the key attestation. Needs megler_init. Only in a build made with
+ * MEGLER_INTEGRITY_TOOLS=1 (this define in the core and the shell, IntegrityProfile in the framework): the releases are
+ * without it. */
+MEGLER_API void megler_set_integrity_profile(const char *package, const char *name);
+#endif
 /*
  * Clears an app's cache, as Android's "Clear cache" does, when the app next starts: before anything of it is open, what is in
  * its private cache and code_cache folders (/data/data/<package>/cache and code_cache) and in its own Android/data/<package>/

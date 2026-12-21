@@ -58,7 +58,7 @@ typedef struct mount {
 #define MOUNT_BLOCK 256
 static mount *g_mount_blocks[256];
 static volatile i32 g_nmounts;
-static mg_lock g_mount_lock = MG_LOCK_INIT;        /* held by whoever changes the table */
+static mg_lock g_mount_lock = MG_LOCK_NAMED("the mount table's lock");        /* held by whoever changes the table */
 #define MOUNT_AT(i) (&g_mount_blocks[(i) / MOUNT_BLOCK][(i) % MOUNT_BLOCK])
 enum { MOUNT_LINK = 1, MOUNT_READ_ONLY = 2, MOUNT_OTHER = 4, MOUNT_HOST_FILE = 8 };
 static char g_package[160] = "com.example.app";
@@ -368,6 +368,23 @@ void mg_fs_configure(const char *package, const char *internal_dir, const char *
         free(p);
         free(h);
     }
+    /*
+     * ART's dalvik cache (/data/dalvik-cache/arm, where it looks for an app's code compiled ahead of time, by its APK's path:
+     * data@app@<package>-1@base.apk@classes.dex and .vdex): a folder beside the app's data, not in it, so that clearing the
+     * app's data keeps its compiled code and the app sees none of it (docs/ART-PLAN.md, milestone 6).
+     */
+    {
+        const char *slash = strrchr(internal_dir, '/'), *back = strrchr(internal_dir, '\\');
+        if (back > slash) slash = back;
+        if (slash) {
+            h = mg_sprintf("%.*s/dalvik-cache", (int)(slash - internal_dir), internal_dir);
+            p = mg_sprintf("%s/arm", h);
+            mg_path_mkdirs(p);
+            free(p);
+            mg_fs_mount("/data/dalvik-cache", h);
+            free(h);
+        }
+    }
     p = mg_sprintf("%s/tmp", internal_dir);
     mg_path_mkdirs(p);
     mg_fs_mount("/data/local/tmp", p);
@@ -438,7 +455,7 @@ void mg_fs_other_app(const char *package, const char *external_dir)
 static void (*g_others_find)(void *user);
 static void *g_others_user;
 static volatile i32 g_others_wanted;               /* 1: not looked for yet */
-static mg_lock g_others_lock = MG_LOCK_INIT;
+static mg_lock g_others_lock = MG_LOCK_NAMED("the files' others lock");
 
 void mg_fs_other_apps(void (*find)(void *user), void *user)
 {
@@ -489,7 +506,7 @@ static void others_mount(void)
 #define APPS_DIR_LEN 10
 static char *(*g_apk_find)(const char *package, const char *file, void *user);
 static void *g_apk_user;
-static mg_lock g_apk_lock = MG_LOCK_INIT;
+static mg_lock g_apk_lock = MG_LOCK_NAMED("the APK files' lock");
 
 void mg_fs_other_apks(char *(*find)(const char *package, const char *file, void *user), void *user)
 {
@@ -497,6 +514,32 @@ void mg_fs_other_apks(char *(*find)(const char *package, const char *file, void 
     g_apk_find = find;
     g_apk_user = user;
     mg_lock_release(&g_apk_lock);
+}
+
+/*
+ * The other apps' files looked for and not there, not looked for again for ten seconds (with g_apk_lock held): the Play
+ * Store asks for its apps' files -- base.apk, split_<name>.apk -- over and over, and each look read the app's source.txt
+ * and took a stat on the host, half a millisecond and more each on QNX.
+ */
+#define APK_MISSES 64
+static struct { char path[200]; u64 at_ns; } g_apk_misses[APK_MISSES];
+static int g_apk_miss_next;
+
+static bool apk_missed(const char *guest)
+{
+    const u64 now = mg_time_monotonic_ns();
+    int i;
+    for (i = 0; i < APK_MISSES; i++)
+        if (g_apk_misses[i].at_ns && now - g_apk_misses[i].at_ns < 10000000000ull && !strcmp(g_apk_misses[i].path, guest)) return true;
+    return false;
+}
+
+static void apk_miss(const char *guest)
+{
+    if (strlen(guest) >= sizeof(g_apk_misses[0].path)) return;
+    strcpy(g_apk_misses[g_apk_miss_next].path, guest);
+    g_apk_misses[g_apk_miss_next].at_ns = mg_time_monotonic_ns();
+    g_apk_miss_next = (g_apk_miss_next + 1) % APK_MISSES;
 }
 
 /* The APK of the app whose folder a normalized path in /data/app names -- or the split the path names in it --, mounted if
@@ -514,10 +557,14 @@ static bool other_apk_mount(const char *g)
     if (end && !strncmp(end + 1, "split_", 6) && !strchr(end + 1, '/')) file = end + 1;
     guest = mg_sprintf(APPS_DIR "%s-1/%s", package, file);
     mg_lock_acquire(&g_apk_lock);
-    if (g_apk_find && !mount_find(guest) && (host = g_apk_find(package, file, g_apk_user)) != NULL) {
-        mount_put(guest, host, MOUNT_READ_ONLY);
-        free(host);
-        mounted = true;
+    if (g_apk_find && !mount_find(guest) && !apk_missed(guest)) {
+        if ((host = g_apk_find(package, file, g_apk_user)) != NULL) {
+            mount_put(guest, host, MOUNT_READ_ONLY);
+            free(host);
+            mounted = true;
+        } else {
+            apk_miss(guest);
+        }
     }
     mg_lock_release(&g_apk_lock);
     free(guest);
@@ -578,9 +625,16 @@ static char *without_alias(char *g)
  */
 static char *proc_self(char *g)
 {
-    static const char *const names[] = { "/proc/4242", "/proc/thread-self" };
+    /* (And /proc/<pid> of the app's other process whose code asks, which getpid answers there: megler.Processes.) */
+    char own[24];
+    const char *names[3] = { "/proc/4242", "/proc/thread-self", NULL };
+    int scope = mg_ld_scope(), pid = scope ? mg_bionic_process_pid(scope) : 0;
     size_t i;
-    for (i = 0; i < MG_COUNT(names); i++) {
+    if (pid) {
+        snprintf(own, sizeof(own), "/proc/%d", pid);
+        names[2] = own;
+    }
+    for (i = 0; i < MG_COUNT(names) && names[i]; i++) {
         size_t n = strlen(names[i]);
         if (!strncmp(g, names[i], n) && (!g[n] || g[n] == '/')) {
             char *out = mg_sprintf("/proc/self%s", g + n);
@@ -1573,9 +1627,11 @@ static char *synthetic(const char *g, size_t *size)
            shared group), the namespaces' numbers, no capabilities, the system call filter every app has on Android 8 and
            later (Seccomp 2), and all processors allowed. Google Play's PairIP (libpairipcore.so) reads the file as it
            starts, with its maps and map_files. */
-        tb_add(&t, "Name:\t%s\nState:\tR (running)\nTgid:\t4242\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t10100\t10100\t10100\t10100\n"
-                   "Gid:\t10100\t10100\t10100\t10100\nFDSize:\t256\nGroups:\t3003 9997 20100 50100 \nNStgid:\t4242\nNSpid:\t4242\nNSpgid:\t4242\n"
-                   "NSsid:\t4242\n", comm, task_tid ? (int)task_tid : 4242);
+        /* (The process's id: 4242, or that of the app's other process whose code asks, as getpid answers there.) */
+        const int me = process_of_scope(mg_ld_scope());
+        tb_add(&t, "Name:\t%s\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t10100\t10100\t10100\t10100\n"
+                   "Gid:\t10100\t10100\t10100\t10100\nFDSize:\t256\nGroups:\t3003 9997 20100 50100 \nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
+                   "NSsid:\t%d\n", comm, me, task_tid ? (int)task_tid : me, me, task_tid ? (int)task_tid : me, me, me);
         free(comm);
         tb_add(&t, "VmPeak:\t%8u kB\nVmSize:\t%8u kB\nVmLck:\t%8u kB\nVmPin:\t%8u kB\nVmHWM:\t%8u kB\nVmRSS:\t%8u kB\n"
                    "RssAnon:\t%8u kB\nRssFile:\t%8u kB\nRssShmem:\t%8u kB\nVmData:\t%8u kB\nVmStk:\t%8u kB\nVmExe:\t%8u kB\n"
@@ -1619,9 +1675,10 @@ static char *synthetic(const char *g, size_t *size)
         u32 rss = process_rss_kb();
         char *comm = task_name[0] ? mg_strdup(task_name) : comm_name();
         mg_ld_exe_phdr(NULL, NULL, &code_lo, &code_hi);
-        tb_add(&t, "%d (%s) R 1 4242 4242 0 -1 4194368 0 0 0 0 %llu 0 0 0 20 0 %d 0 %llu %llu %u %llu %llu %llu %llu 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 "
+        const int me = process_of_scope(mg_ld_scope());
+        tb_add(&t, "%d (%s) R 1 %d %d 0 -1 4194368 0 0 0 0 %llu 0 0 0 20 0 %d 0 %llu %llu %u %llu %llu %llu %llu 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 "
                    "%llu %llu %llu %llu %llu %llu %llu 0\n",
-               task_tid ? (int)task_tid : 4242, comm, (unsigned long long)cpu, threads, (unsigned long long)start, (unsigned long long)rss * 1024ull, rss / 4u,
+               task_tid ? (int)task_tid : me, comm, me, me, (unsigned long long)cpu, threads, (unsigned long long)start, (unsigned long long)rss * 1024ull, rss / 4u,
                (unsigned long long)(MG_GUEST_LP64 ? ~0ull : 0xFFFFFFFFull), (unsigned long long)code_lo, (unsigned long long)code_hi, (unsigned long long)stack,
                (unsigned long long)code_hi, (unsigned long long)code_hi, (unsigned long long)code_hi, (unsigned long long)args_lo,
                (unsigned long long)args_hi, (unsigned long long)args_hi, (unsigned long long)args_hi);
@@ -1651,7 +1708,11 @@ static char *synthetic(const char *g, size_t *size)
     } else if (!strcmp(g, "/proc/sys/kernel/random/boot_id") || !strcmp(g, "/proc/sys/kernel/random/uuid")) {
         kernel_uuid(&t, !strcmp(g, "/proc/sys/kernel/random/boot_id"));
     } else if (!strcmp(g, "/proc/version")) {
+#if defined(__APPLE__)
+        tb_add(&t, "Linux version 4.4.0-megler (megler@ios) #1 SMP PREEMPT\n");
+#else
         tb_add(&t, "Linux version 4.4.0-megler (megler@w10m) #1 SMP PREEMPT\n");
+#endif
     } else if (!strcmp(g, "/sys/devices/system/cpu/possible") || !strcmp(g, "/sys/devices/system/cpu/present") ||
                !strcmp(g, "/sys/devices/system/cpu/online")) {
         cpu_list(&t, cpus);
@@ -1776,6 +1837,7 @@ typedef struct gobj {
     bool shm;
     int shm_prot;
     int shm_seals;                 /* memfd's F_ADD_SEALS */
+    bool shm_written;              /* written, or mapped shared and writable, since it was made: else all zero (mg_fd_shm_zero) */
     /*
      * Its pages: a section of the host's (mg_section), of which every mmap is a view (mg_fd_shm_map), all the same memory,
      * as Linux's mappings of an ashmem region or a memfd are. `capacity` is what the section holds; NULL while the size is
@@ -1841,10 +1903,38 @@ static void ino_destroy(struct gobj *o);
 
 #define MAX_FDS 1024
 static gobj *g_fds[MAX_FDS];
+/* Each descriptor's fdsan owner tag (android_fdsan_exchange_owner_tag, below g_close), 0 for none. */
+static u64 g_fd_tags[MAX_FDS];
 static u8 g_cloexec[MAX_FDS];
-static mg_lock g_io_lock = MG_LOCK_INIT;
+static u8 g_fork_fd_unavailable[MAX_FDS];
+/*
+ * The process each descriptor is its own: the linker scope of one of the app's other processes whose code made it, or was
+ * handed it (mg_fd_set_process: a ParcelFileDescriptor detached there), 0 for the app's own process. When such a process
+ * ends its own are closed (mg_fd_close_process), as the kernel closes a dead process's: the WebView's renderer in a process
+ * of its own, ended, kept its end of the Mojo channel open, and the browser, never told, waited for good on its
+ * synchronous compositor's call to it.
+ */
+static u8 g_fd_process[MAX_FDS];
+static void fd_made(int fd);
+static mg_lock g_io_lock = MG_LOCK_NAMED("the descriptors' lock");
 static bool g_io_inited;
 static u32 file_ino(const char *host_path);
+
+void mg_fd_fork_child(void)
+{
+    for (int fd = 0; fd < MAX_FDS; ++fd) {
+        const gobj *o = g_fds[fd];
+        if (!o || o->type == OBJ_FILE || o->type == OBJ_LOG || o->type == OBJ_NULL || o->type == OBJ_RANDOM) continue;
+        /* Keep the descriptor number reserved. The child may close it or overwrite it. */
+        g_fds[fd] = NULL;
+        g_fork_fd_unavailable[fd] = 1;
+    }
+}
+
+static int fd_lookup_error(int fd)
+{
+    return fd >= 0 && fd < MAX_FDS && g_fork_fd_unavailable[fd] ? GE_OPNOTSUPP : GE_BADF;
+}
 
 /*
  * A file's execute bit, which Windows has nowhere to keep. Android makes an app's files without one (FileOutputStream's
@@ -1860,7 +1950,7 @@ static u32 file_ino(const char *host_path);
  * as Android makes one, without. The files of the app's own library folder have one, as Android's package manager gives
  * the libraries it puts there 0755. A directory has its own (0771): it may be searched.
  */
-static mg_lock g_exec_lock = MG_LOCK_INIT;
+static mg_lock g_exec_lock = MG_LOCK_NAMED("exec's lock");
 static char **g_exec;
 static volatile i32 g_nexec;
 static i32 g_exec_cap;
@@ -1987,7 +2077,17 @@ u32 mg_fd_lock_taken_under_mappings(void) { return (u32)g_io_under_mappings; }
  * is seen within it, as the many other changes, which each woke every waiter, made it seen before. (Their callers work out
  * their own limits: a wait that ends so is one more look.)
  */
-#define IO_ANNOUNCED_LOOK_NS 200000000ull
+static u64 io_announced_look_ns(void)
+{
+#if MG_ARCH_ARM64
+    /* The translated scheduler cannot enter guest code from Winsock's host callbacks. (Asked once: every wait of every
+     * ARM64 Megler comes here.) */
+    static volatile i32 translated = -1;
+    if (translated < 0) translated = !strcmp(mg_host_name(), "win32-x64-arm64-translated");
+    if (translated) return 8000000ull;
+#endif
+    return 200000000ull;
+}
 typedef struct io_waiter {
     struct io_waiter *prev, *next;     /* among g_waiters while it waits */
     mg_cond *cond;
@@ -2067,9 +2167,12 @@ static int fd_alloc_locked(gobj *o, int at_least)
 {
     int fd;
     for (fd = at_least < 0 ? 0 : at_least; fd < MAX_FDS; fd++) {
-        if (!g_fds[fd]) {
+        if (!g_fds[fd] && !g_fork_fd_unavailable[fd]) {
+            int scope = mg_ld_scope();
             g_fds[fd] = o;
             g_cloexec[fd] = 0;
+            g_fd_process[fd] = scope > 0 && scope < 256 && mg_bionic_process_pid(scope) ? (u8)scope : 0;
+            fd_made(fd);
             return fd;
         }
     }
@@ -2284,7 +2387,7 @@ static void file_said(const char *what, const char *path, long result, const voi
 #pragma intrinsic(_ReturnAddress)
 #define FILE_CALLER() _ReturnAddress()
 #else
-#define FILE_CALLER() __builtin_return_address(0)
+#define FILE_CALLER() MG_HOST_CALLER()
 #endif
 #define FILE_SAID(what, path, result) file_said(what, path, (long)(result), FILE_CALLER())
 
@@ -2340,30 +2443,34 @@ static int db_obj(const gobj *o) { return o->sqlite ? 1 : db_file(o->path); }
  * A file opened over and over: the first 200 opens of one path within 10 s are said once, with the Java frames of the
  * thread that opened it last (mg_core_thread_detail), as an app's loop shows itself (Google Play services read its module
  * configuration and rewrote ChimeraConfigService.xml a hundred times a second, on several threads, in every app). A few
- * paths at most are said; the table is by a hash of the path, and a collision only starts a count again.
+ * paths at most are said; the table is by a hash of the path, and a collision only starts a count again. stat is counted
+ * the same way (stat_counted), in a table of its own: the Play Store's main thread spent a third to three quarters of its
+ * time in File.lastModified on the BlackBerry Leap, where a stat costs a millisecond or more.
  */
-static void open_counted(const char *path)
+static void path_counted(int kind, const char *path)
 {
     enum { SLOTS = 64, TIMES = 200, WINDOW_MS = 10000, SAID_MAX = 6 };
-    static struct { volatile u32 hash, count, from, said; } slots[SLOTS];
-    static volatile i32 said_total;
+    static struct { volatile u32 hash, count, from, said; } slots[2][SLOTS];
+    static volatile i32 said_total[2];
     u32 h = 2166136261u, now = (u32)(mg_time_monotonic_ns() / 1000000ull), i;
     const char *c;
     char frames[1500];
     for (c = path; *c; c++) h = (h ^ (u8)*c) * 16777619u;
     i = h % SLOTS;
-    if (slots[i].hash != h || now - slots[i].from > WINDOW_MS) {
-        slots[i].hash = h;
-        slots[i].from = now;
-        slots[i].count = 1;
+    if (slots[kind][i].hash != h || now - slots[kind][i].from > WINDOW_MS) {
+        slots[kind][i].hash = h;
+        slots[kind][i].from = now;
+        slots[kind][i].count = 1;
         return;
     }
-    if (++slots[i].count != TIMES || slots[i].said || mg_atomic_add(&said_total, 1) > SAID_MAX) return;
-    slots[i].said = 1;
+    if (++slots[kind][i].count != TIMES || slots[kind][i].said || mg_atomic_add(&said_total[kind], 1) > SAID_MAX) return;
+    slots[kind][i].said = 1;
     mg_core_thread_detail(frames, sizeof(frames));
-    mg_warn("open: %s opened %u times in %u ms%s", path, (unsigned)TIMES, (unsigned)(now - slots[i].from),
-            frames[0] ? frames : " (not from Java)");
+    mg_warn("%s: %s %s %u times in %u ms%s", kind ? "stat" : "open", path, kind ? "asked of" : "opened", (unsigned)TIMES,
+            (unsigned)(now - slots[kind][i].from), frames[0] ? frames : " (not from Java)");
 }
+static void open_counted(const char *path) { path_counted(0, path); }
+static void stat_counted(const char *path) { path_counted(1, path); }
 
 static bool fifo_marked(const char *h, u64 size);
 static int fifo_open(gobj *o, const char *h);
@@ -2470,7 +2577,14 @@ static int g_open(const char *path, int flags, int mode)
                 o->type = OBJ_FILE;
                 o->ino = file_ino(h);
             } else if (!asked && err == MG_E_ISDIR) is_dir = true;
-            else why = mg_errno_of(err);
+            else {
+                /* (An error the layer has no name for, an I/O error to the app: said with the host's number, the first 10.) */
+                static volatile i32 said;
+                if (err == MG_E_IO && mg_atomic_add(&said, 1) <= 10)
+                    mg_warn("file: an open of %s (0x%x) failed: the host's error %u, an I/O error to the app", g, (unsigned)flags,
+                            (unsigned)mg_host_last_error());
+                why = mg_errno_of(err);
+            }
         }
         if (!why && is_dir) {
             if (acc) why = GE_ISDIR;
@@ -2528,9 +2642,34 @@ static int g_creat(const char *path, int mode) { return g_open(path, 1 | G_O_CRE
 static int g_open_2(const char *path, int flags) { return g_open(path, flags, 0); }
 static int g_openat_2(int dirfd, const char *path, int flags) { return g_openat(dirfd, path, flags, 0); }
 
+/*
+ * Who closed each descriptor last (its thread's id and its process's linker scope), for the line a close of one that is
+ * not open says: all of an app's processes share one table here, and a descriptor one closes under another's feet is
+ * found so (the WebView's renderer apart: Chromium ends the app when a close fails).
+ */
+static i32 g_fd_closed_tid[MAX_FDS];
+static u8 g_fd_closed_scope[MAX_FDS];
+/* And who made it (its thread's id and the linker scope then): fd_alloc_locked, g_dup3. */
+static i32 g_fd_made_tid[MAX_FDS];
+static u8 g_fd_made_scope[MAX_FDS];
+/* (The first 20 such closes are said.) */
+static volatile i32 g_fd_ebadf_said;
+static void fd_made(int fd)
+{
+    if (mg_guest_tp_get()) {
+        int scope = mg_ld_scope();
+        g_fd_made_tid[fd] = mg_gthread_self()->tid;
+        g_fd_made_scope[fd] = scope > 0 && scope < 256 ? (u8)scope : 0;
+    } else {
+        g_fd_made_tid[fd] = 0;
+        g_fd_made_scope[fd] = 0;
+    }
+}
+
 static int g_close(int fd)
 {
     gobj *o;
+    bool unavailable;
     io_init();
     if (fd < 0 || fd >= MAX_FDS) {
         mg_set_errno(GE_BADF);
@@ -2539,14 +2678,81 @@ static int g_close(int fd)
     mg_lock_acquire(&g_io_lock);
     o = g_fds[fd];
     g_fds[fd] = NULL;
+    unavailable = g_fork_fd_unavailable[fd] != 0;
+    g_fork_fd_unavailable[fd] = 0;
     mg_lock_release(&g_io_lock);
+    if (unavailable) return 0;
     if (!o) {
+        if (mg_guest_tp_get() && mg_atomic_add(&g_fd_ebadf_said, 1) < 20) {
+            int scope = mg_ld_scope();
+            mg_warn("close(%d): not open (EBADF), asked by thread %d of scope %d; it was made by thread %d of scope %d and closed last by"
+                    " thread %d of scope %d", fd, (int)mg_gthread_self()->tid, scope, (int)g_fd_made_tid[fd], (int)g_fd_made_scope[fd],
+                    (int)g_fd_closed_tid[fd], (int)g_fd_closed_scope[fd]);
+        }
         mg_set_errno(GE_BADF);
         return -1;
     }
+    if (mg_guest_tp_get()) {
+        int scope = mg_ld_scope();
+        g_fd_closed_tid[fd] = mg_gthread_self()->tid;
+        g_fd_closed_scope[fd] = scope > 0 && scope < 256 ? (u8)scope : 0;
+    }
+    g_fd_tags[fd] = 0;
     fd_put(o);
     return 0;
 }
+
+/*
+ * fdsan, bionic's file descriptor sanitizer (Android 10 on, <android/fdsan.h>): the owner tag of each descriptor
+ * (android_fdsan_exchange_owner_tag, _close_with_tag, _get_owner_tag), the tags' parts, and the process's error level. Its
+ * functions were not here at all, and Android 9's libc.so has none: QQ Music's libfd_scan_setter.so, told the device is
+ * Android 14, takes android_fdsan_set_error_level by dlsym and calls it unchecked, and the app ended calling address 0
+ * (0.1.0.880); Tencent's RMonitor and Cronet import them weakly. The tags are kept and answered as bionic's are -- an
+ * exchange takes only from the tag expected, a close drops the tag -- but nothing is checked: a mismatch, or a plain close
+ * of an owned descriptor, which Android reports at the error level (or aborts at FATAL), passes here unsaid. The level is
+ * kept and told; it starts at WARN_ONCE, an app's process's on Android.
+ */
+static volatile i32 g_fdsan_level = 1;           /* ANDROID_FDSAN_ERROR_LEVEL_WARN_ONCE */
+
+static u64 g_fdsan_create_owner_tag(u32 type, u64 tag)
+{
+    if (!tag) return 0;
+    return ((u64)(type & 0xFF) << 56) | (tag & ((1ull << 56) - 1));
+}
+
+static void g_fdsan_exchange_owner_tag(int fd, u64 expected, u64 tag)
+{
+    if (fd < 0 || fd >= MAX_FDS) return;
+    mg_lock_acquire(&g_io_lock);
+    if (g_fd_tags[fd] == expected) g_fd_tags[fd] = tag;
+    mg_lock_release(&g_io_lock);
+}
+
+static u64 g_fdsan_get_owner_tag(int fd)
+{
+    return fd >= 0 && fd < MAX_FDS ? g_fd_tags[fd] : 0;
+}
+
+static int g_fdsan_close_with_tag(int fd, u64 tag)
+{
+    (void)tag;
+    return g_close(fd);
+}
+
+static const char *g_fdsan_get_tag_type(u64 tag)
+{
+    static const char *const names[] = { "native object of unknown type", "FILE*", "DIR*", "unique_fd", "sqlite", "FileInputStream",
+                                         "FileOutputStream", "RandomAccessFile", "ParcelFileDescriptor", "ART FdFile",
+                                         "DatagramSocketImpl", "SocketImpl", "ZipArchive", "native_handle_t", "Parcel" };
+    u32 type = (u32)(tag >> 56);
+    if (type == 0xFF) return "Java object of unknown type";
+    return type < MG_COUNT(names) ? names[type] : names[0];
+}
+
+static u64 g_fdsan_get_tag_value(u64 tag) { return (u64)((i64)(tag << 8) >> 8); }
+static int g_fdsan_get_error_level(void) { return g_fdsan_level; }
+static int g_fdsan_set_error_level(int level) { return mg_atomic_xchg(&g_fdsan_level, level); }
+static int g_fdsan_set_error_level_from_property(int level) { return g_fdsan_set_error_level(level); }
 
 /*
  * An open or a close that bionic makes inside its C library for an app's call -- fopen's open, fclose's close, mkstemp's,
@@ -2620,6 +2826,7 @@ static int io_wait_as(io_waiter *w, u64 ns)
     /* (A thread of a process that ends meanwhile goes back to none of its code: mg_gwait says how.) */
     mg_atomic_xchg(&t->waiting, 1);
     if (!mg_signals_ready(t)) {
+        mg_thread_wait_say("the app's wait for descriptors (poll, epoll, a socket's read)");
         if (ns) ok = mg_cond_wait_ns(w->cond, &g_io_lock, ns);
         else mg_cond_wait(w->cond, &g_io_lock);
     }
@@ -2663,13 +2870,26 @@ int mg_fd_wait_locked(u64 timeout_ns)
     w.nwatch = 0;
     w.all = false;
     w.announced = true;
-    if (!timeout_ns || timeout_ns > IO_ANNOUNCED_LOOK_NS) timeout_ns = IO_ANNOUNCED_LOOK_NS;
+    const u64 look = io_announced_look_ns();
+    if (!timeout_ns || timeout_ns > look) timeout_ns = look;
     return io_wait_as(&w, timeout_ns);
 }
 
 static bool shm_copy(gobj *o, u64 at, void *buf, size_t n, bool write);
 static i32 ino_read(gobj *o, void *buf, u32 n);
 static i32 signalfd_read(gobj *o, void *buf, u32 n);
+
+/*
+ * A read of a file the host refused with an error the layer has no name for (an I/O error to the app), said with the host's
+ * own number, the first 10: Play Store's counters read EIO on the BlackBerry Leap (RandomAccessFile.readLong).
+ */
+static void read_failed(const gobj *o, u32 n, u32 host_error)
+{
+    static volatile i32 said;
+    if (mg_atomic_add(&said, 1) > 10) return;
+    mg_warn("file: a read of %u bytes of %s failed: the host's error %u, an I/O error to the app (opened 0x%x)", (unsigned)n,
+            o->path ? o->path : "(no path)", (unsigned)host_error, (unsigned)o->flags);
+}
 
 static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
 {
@@ -2678,6 +2898,7 @@ static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
     switch (o->type) {
     case OBJ_FILE:
         r = positioned ? mg_file_pread(o->file, buf, n, offset, &err) : mg_file_read(o->file, buf, n, &err);
+        if (r < 0 && err == MG_E_IO) read_failed(o, n, mg_host_last_error());
         if (r < 0) mg_set_errno(mg_errno_of(err));
         else if (r > 0 && g_ino_watches) ino_path(o->path, G_IN_ACCESS, 0, false);
         return (i32)r;
@@ -2815,6 +3036,7 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
             mg_set_errno(GE_NOMEM);
             return -1;
         }
+        if (n) o->shm_written = true;
         if (!positioned) o->pos += n;
         return (i32)n;
     }
@@ -2832,7 +3054,13 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
         if (r > 0 && g_ino_watches) ino_path(o->path, G_IN_MODIFY, 0, false);
         return (i32)r;
     case OBJ_NULL:
+        return (i32)n;
     case OBJ_RANDOM:
+        /* The kernel reads what is written to the pool (copy_from_user): EFAULT from memory the app may not read. */
+        if (n && !mg_mmap_readable(buf, n)) {
+            mg_set_errno(GE_FAULT);
+            return -1;
+        }
         return (i32)n;
     case OBJ_LOG: {
         /* A line at a time: what the app prints arrives in pieces. */
@@ -2915,7 +3143,7 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
 #define WITH_FD(fd, o, fail)        \
     gobj *o = fd_get(fd);           \
     if (!o) {                       \
-        mg_set_errno(GE_BADF);      \
+        mg_set_errno(fd_lookup_error(fd)); \
         return fail;                \
     }
 
@@ -2941,6 +3169,42 @@ static gssize g_write(int fd, const void *buf, size_t n)
 i32 mg_fd_read(int fd, void *buf, u32 n) { return (i32)g_read(fd, buf, n); }
 i32 mg_fd_write(int fd, const void *buf, u32 n) { return (i32)g_write(fd, buf, n); }
 int mg_fd_close(int fd) { return g_close(fd); }
+
+void mg_fd_set_process(int fd, int ld_scope)
+{
+    if (fd < 0 || fd >= MAX_FDS || ld_scope < 0 || ld_scope >= 256) return;
+    mg_lock_acquire(&g_io_lock);
+    if (g_fds[fd]) g_fd_process[fd] = (u8)ld_scope;
+    mg_lock_release(&g_io_lock);
+}
+
+int mg_fd_close_process(int ld_scope)
+{
+    int fd, n = 0;
+    if (ld_scope <= 0 || ld_scope >= 256) return 0;
+    io_init();
+    for (fd = 3; fd < MAX_FDS; fd++) {
+        bool its, shared = false;
+        int other, e;
+        mg_lock_acquire(&g_io_lock);
+        its = g_fds[fd] && g_fd_process[fd] == (u8)ld_scope;
+        for (other = 0; its && !shared && other < MAX_FDS; other++)
+            shared = other != fd && g_fds[other] == g_fds[fd] && g_fd_process[other] != (u8)ld_scope;
+        mg_lock_release(&g_io_lock);
+        if (!its || shared) continue;
+        /*
+         * A socket no live process holds a descriptor of is shut, as the last close of it is on Linux: its peer hears the end.
+         * The number itself stays taken: whose a descriptor is goes by the thread that made it, and the browser's own code
+         * runs on the renderer's threads here (the binder's calls back are made on the caller's thread), so a descriptor of
+         * the browser's may be counted the renderer's; closed, the browser's own close of it later failed (EBADF), and
+         * Chromium's ScopedFD ends the app on that. Left open, it costs a slot of the table.
+         */
+        e = *mg_errno_ptr();
+        if (mg_net_shutdown_fd(fd) == 0) n++;
+        mg_set_errno(e);
+    }
+    return n;
+}
 
 char *mg_fd_file_path(int fd, u32 *ino)
 {
@@ -3282,6 +3546,21 @@ void *mg_fd_file_map(int fd, u64 offset, size_t len, void **base, size_t *mapped
     return p;
 }
 
+void *mg_fd_file_map_cow(int fd, u64 offset, size_t len, void **base, size_t *mapped)
+{
+    void *p = NULL;
+    mg_stat st;
+    WITH_FD(fd, o, NULL)
+    if (o->type != OBJ_FILE || (o->flags & G_O_ACCMODE) == 1 || !mg_file_stat(o->file, &st) || offset + len > st.size) {
+        mg_set_errno(GE_NODEV);
+    } else {
+        p = mg_file_map_cow(o->file, offset, len, base, mapped);
+        if (!p) mg_set_errno(GE_NODEV);
+    }
+    fd_put(o);
+    return p;
+}
+
 /*
  * The same view for a private read-only mapping, of a file of the host's own alone (mg_fs_mount_host_file): nobody here
  * writes such a file, so the view shows what a copy made now would hold for as long as it is mapped. NULL for any other
@@ -3313,6 +3592,7 @@ void *mg_fd_shm_map(int fd, u64 offset, size_t len, bool code, bool *writable, v
         p = code ? mg_section_map_code(o->section, offset, MG_ALIGN_UP(len, MG_PAGE), base) : NULL;
         if (p) *writable = false;
         else p = mg_section_map(o->section, offset, MG_ALIGN_UP(len, MG_PAGE), *writable, base);
+        if (p && *writable) o->shm_written = true;
         if (!p) mg_set_errno(GE_NOMEM);
         else *mapped = MG_ALIGN_UP(len, MG_PAGE) + (size_t)((u8 *)p - (u8 *)*base);
     }
@@ -3648,7 +3928,48 @@ static void fill_ashmem(g_stat *out, u64 size, const char *gpath)
 static int g_fstat(int fd, g_stat *out);
 static int fd_link_number(const char *path);
 
+static int g_stat_path_do(const char *path, g_stat *out);
+
+/*
+ * With the flag stat-times: a stat that took 2 ms or more is said (the first 60), and every 10 s how many there were and
+ * the time they took in all, the slowest's path. On the BlackBerry Leap a stat the host answers in 0.6 ms took 4 to 50 ms
+ * and more, every thread of Play Store's at one priority (mg_thread_set_priority in mg_host_posix.c).
+ */
 static int g_stat_path(const char *path, g_stat *out)
+{
+    static volatile i32 timed = -1, slow_said, calls, us_sum, sums_said;
+    static volatile u32 from_ms;
+    static char top[160];
+    static volatile u32 top_us;
+    u64 t0, us;
+    u32 now;
+    int r;
+    if (timed < 0) {
+        if (!megler_data_dir()[0]) return g_stat_path_do(path, out);
+        timed = mg_flag("stat-times") ? 1 : 0;
+    }
+    if (!timed) return g_stat_path_do(path, out);
+    t0 = mg_time_monotonic_ns();
+    r = g_stat_path_do(path, out);
+    us = (mg_time_monotonic_ns() - t0) / 1000ull;
+    now = (u32)(t0 / 1000000ull);
+    if (us >= 2000 && mg_atomic_add(&slow_said, 1) < 60) mg_info("stat: %s took %u us (%d)", path ? path : "(null)", (unsigned)us, r);
+    mg_atomic_add(&calls, 1);
+    mg_atomic_add(&us_sum, (i32)us);
+    if (us > top_us) { top_us = (u32)us; mg_strlcpy(top, path ? path : "", sizeof(top)); }
+    if (!from_ms) from_ms = now;
+    if (now - from_ms >= 10000) {
+        from_ms = now;
+        if (mg_atomic_add(&sums_said, 1) < 30)
+            mg_info("stat: %d calls in 10 s, %d ms in all; the slowest %u us, %s", (int)calls, (int)(us_sum / 1000), (unsigned)top_us, top);
+        calls = 0;
+        us_sum = 0;
+        top_us = 0;
+    }
+    return r;
+}
+
+static int g_stat_path_do(const char *path, g_stat *out)
 {
     char *g, *h;
     mg_stat st;
@@ -3659,6 +3980,7 @@ static int g_stat_path(const char *path, g_stat *out)
         mg_set_errno(GE_NOENT);
         return -1;
     }
+    stat_counted(path);
     /* A descriptor's link in /proc/self/fd, followed: what the descriptor is (fstat), as Linux follows it. */
     if (!strncmp(path, "/proc/", 6) && strstr(path, "/fd/")) {
         int fd = fd_link_number(path);
@@ -3827,6 +4149,8 @@ static int g_fstat(int fd, g_stat *out)
 
 static int g_fstatat(int dirfd, const char *path, g_stat *out, int flags)
 {
+    /* (AT_EMPTY_PATH with an empty path: the descriptor's own file, as fstat, or the current directory's for AT_FDCWD.) */
+    if ((flags & 0x1000) && path && !*path) return dirfd == -100 ? g_stat_path(".", out) : g_fstat(dirfd, out);
     if (dirfd != -100 && path && path[0] != '/') {
         gobj *d = fd_get(dirfd);
         char *full;
@@ -4033,9 +4357,39 @@ PATH_OP(g_unlink, GE_BUSY, mg_path_remove(h, &err), (file_unlinked(h, g), fifo_u
 PATH_OP(g_rmdir, GE_BUSY, mg_path_rmdir(h, &err), (void)0, ino_removed(g, true))
 PATH_OP(mkdir_host, GE_EXIST, mg_path_mkdir(h, &err), (void)0, ino_path(g, G_IN_CREATE, 0, true))
 
+static char *path_at(int dirfd, const char *path);
+
 static int g_mkdir(const char *path, int mode) { (void)mode; return mkdir_host(path); }
-static int g_mkdirat(int dirfd, const char *path, int mode) { (void)dirfd; (void)mode; return mkdir_host(path); }
-static int g_unlinkat(int dirfd, const char *path, int flags) { (void)dirfd; return (flags & 0x200) ? g_rmdir(path) : g_unlink(path); }
+/*
+ * mkdirat and unlinkat relative to their directory's descriptor, as openat takes it (path_at): both took the path as it was,
+ * relative to the current directory. libc++'s std::filesystem::remove_all opens each directory and removes its entries by
+ * name, unlinkat(dir, name, ...): every entry was "not found", and Messenger's start ended in an uncaught filesystem_error
+ * ("in remove_all: No such file or directory", issue #3). unlinkat takes no flag but AT_REMOVEDIR (EINVAL, as Linux's).
+ */
+static int g_mkdirat(int dirfd, const char *path, int mode)
+{
+    char *full = path_at(dirfd, path);
+    int r;
+    (void)mode;
+    if (!full) return -1;
+    r = mkdir_host(full);
+    free(full);
+    return r;
+}
+static int g_unlinkat(int dirfd, const char *path, int flags)
+{
+    char *full;
+    int r;
+    if (flags & ~0x200) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    full = path_at(dirfd, path);
+    if (!full) return -1;
+    r = (flags & 0x200) ? g_rmdir(full) : g_unlink(full);
+    free(full);
+    return r;
+}
 
 static int g_remove(const char *path)
 {
@@ -4083,7 +4437,15 @@ static int g_rename(const char *from, const char *to)
     free(b);
     return ok ? 0 : -1;
 }
-static int g_renameat(int d1, const char *from, int d2, const char *to) { (void)d1; (void)d2; return g_rename(from, to); }
+/* (Each name relative to its own directory's descriptor, as mkdirat's.) */
+static int g_renameat(int d1, const char *from, int d2, const char *to)
+{
+    char *a = path_at(d1, from), *b = a ? path_at(d2, to) : NULL;
+    int r = a && b ? g_rename(a, b) : -1;
+    free(a);
+    free(b);
+    return r;
+}
 
 static int g_truncate(const char *path, goff size)
 {
@@ -4252,8 +4614,8 @@ static int g_fail_link(const char *a, const char *b)
     return -1;
 }
 /*
- * And their *at forms, which Flutter's engine (dart:io) imports: as this file's other *at calls, the path as it is, its
- * directory descriptor not looked at. Each was missing, and its first call would have ended in the unresolved stub.
+ * And their *at forms, which Flutter's engine (dart:io) imports: each was missing, and its first call would have ended in the
+ * unresolved stub. A relative path is relative to the directory's descriptor, as every *at call's here (path_at).
  */
 static gssize g_readlinkat(int dirfd, const char *path, char *buf, size_t n)
 {
@@ -4276,9 +4638,38 @@ static gssize g_readlinkat(int dirfd, const char *path, char *buf, size_t n)
     }
     return g_readlink(path, buf, n);
 }
-static int g_symlinkat(const char *target, int dirfd, const char *path) { (void)dirfd; return g_fail_link(target, path); }
-/* linkat: link's answer, there being no second name for a file here (Discord's libappmodules.so imports it). */
-static int g_linkat(int fromfd, const char *from, int tofd, const char *to, int flags) { (void)fromfd; (void)tofd; (void)flags; return g_fail_link(from, to); }
+/*
+ * symlinkat and linkat: link's answer, there being no second name for a file here (Discord's libappmodules.so imports
+ * linkat) -- after their directories' descriptors are looked at, as Linux's: one not open is EBADF first.
+ */
+static int g_symlinkat(const char *target, int dirfd, const char *path)
+{
+    char *full = path_at(dirfd, path);
+    int r = full ? g_fail_link(target, full) : -1;
+    free(full);
+    return r;
+}
+static int g_linkat(int fromfd, const char *from, int tofd, const char *to, int flags)
+{
+    char *a = path_at(fromfd, from), *b = a ? path_at(tofd, to) : NULL;
+    int r = a && b ? g_fail_link(a, b) : -1;
+    (void)flags;
+    free(a);
+    free(b);
+    return r;
+}
+/* fchownat: chown's answer (the app's own files are its own already), for the file relative to its directory's descriptor. */
+static int g_fchownat(int dirfd, const char *path, int u, int g, int flags)
+{
+    char *full = path_at(dirfd, path);
+    g_stat st;
+    int r;
+    (void)u; (void)g;
+    if (!full) return -1;
+    r = (flags & 0x100) ? g_lstat_path(full, &st) : g_stat_path(full, &st);
+    free(full);
+    return r;
+}
 /*
  * chroot: an app may not change its root: the kernel's answer to a process without CAP_SYS_CHROOT is EPERM, after ENOENT
  * or ENOTDIR for a path that is not a directory, which it looks up before it asks who is calling. (Android's own filter
@@ -4496,6 +4887,7 @@ typedef struct g_dir {
     u8 *types;
     u32 count, cap, at;
     int fd;
+    char *path;                     /* the guest's path of it, whole: what dirfd opens (g_dirfd) */
     g_dirent ent;
 } g_dir;
 
@@ -4575,7 +4967,7 @@ static void map_files_dir_add(const char *name, void *user)
     d->types[d->count - 1] = 10;
 }
 
-static g_dir *g_opendir(const char *path)
+static g_dir *g_opendir_listed(const char *path)
 {
     char *g, *h;
     g_dir *d;
@@ -4648,6 +5040,30 @@ static g_dir *g_opendir(const char *path)
         }
         free(g);
         if (!d) mg_set_errno(GE_NOENT);
+        return d;
+    }
+    /*
+     * /proc itself: the process's own folder by its pid (getpid's, the app's other process's where its code asks), self and
+     * thread-self, and the files made up for it. It was no folder at all: GTA Vice City's code said "can't open /proc"
+     * (compatibility report #164). Other processes' folders are not there, as an app on Android 7 and later sees none.
+     */
+    if (!strcmp(g, "/proc")) {
+        static const char *const files[] = { "cpuinfo", "meminfo", "stat", "version" };
+        char name[16];
+        int scope = mg_ld_scope(), pid = scope ? mg_bionic_process_pid(scope) : 0;
+        d = (g_dir *)mg_alloc(sizeof(*d));
+        d->fd = -1;
+        dir_add(".", true, d);
+        dir_add("..", true, d);
+        snprintf(name, sizeof(name), "%d", pid ? pid : 4242);
+        dir_add(name, true, d);
+        dir_add("self", false, d);
+        d->types[d->count - 1] = 10;            /* DT_LNK, as Linux lists its links */
+        dir_add("thread-self", false, d);
+        d->types[d->count - 1] = 10;
+        dir_add("sys", true, d);
+        for (k = 0; k < (int)MG_COUNT(files); k++) dir_add(files[k], false, d);
+        free(g);
         return d;
     }
     h = host_of_normal(g);
@@ -4748,6 +5164,14 @@ static g_dir *g_opendir(const char *path)
     return d;
 }
 
+/* A directory listed, with the whole path it was opened by kept for dirfd (g_dirfd). */
+static g_dir *g_opendir(const char *path)
+{
+    g_dir *d = g_opendir_listed(path);
+    if (d) d->path = normalize(path);
+    return d;
+}
+
 static g_dir *g_fdopendir(int fd)
 {
     gobj *o = fd_get(fd);
@@ -4789,6 +5213,7 @@ static int g_closedir(g_dir *d)
     u32 i;
     if (!d) return -1;
     if (d->fd >= 0) g_close(d->fd);
+    free(d->path);
     for (i = 0; i < d->count; i++) free(d->names[i]);
     free(d->names);
     free(d->types);
@@ -4855,11 +5280,27 @@ static gssize g_getdents64(int fd, void *buf, size_t size)
 static void g_rewinddir(g_dir *d) { if (d) d->at = 0; }
 static long g_telldir(g_dir *d) { return d ? (long)d->at : -1; }
 static void g_seekdir(g_dir *d, long at) { if (d && at >= 0 && (u32)at <= d->count) d->at = (u32)at; }
+/*
+ * dirfd: the directory's descriptor, as bionic's DIR holds one from its opendir -- here opened at the first call (read-only,
+ * O_DIRECTORY, close-on-exec), by the whole path the listing was made from, and closed by closedir; fdopendir's own. Rust's
+ * std reads an entry's metadata by fstatat(dirfd(dir), name) (fs::read_dir's DirEntry::metadata), and this said EOPNOTSUPP:
+ * AnkiDroid's media sync (its Rust backend) failed at once with "Operation not supported on transport endpoint (os error
+ * 95)" (compatibility report #128, 0.1.0.880).
+ */
 static int g_dirfd(g_dir *d)
 {
-    (void)d;
-    mg_set_errno(GE_OPNOTSUPP);
-    return -1;
+    if (!d) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    if (d->fd < 0) {
+        if (!d->path) {
+            mg_set_errno(GE_NOENT);
+            return -1;
+        }
+        d->fd = g_open(d->path, G_O_DIRECTORY | G_O_CLOEXEC, 0);
+    }
+    return d->fd;
 }
 
 static int g_scandir(const char *path, g_dirent ***out, mg_addr filter, mg_addr compare)
@@ -4890,6 +5331,15 @@ static int g_scandir(const char *path, g_dirent ***out, mg_addr filter, mg_addr 
     }
     *out = list;
     return n;
+}
+
+/* scandirat: scandir of the directory relative to `dirfd`, as openat takes it (bionic has it, Android 9 exports it). */
+static int g_scandirat(int dirfd, const char *path, g_dirent ***out, mg_addr filter, mg_addr compare)
+{
+    char *full = path_at(dirfd, path);
+    int r = full ? g_scandir(full, out, filter, compare) : -1;
+    free(full);
+    return r;
 }
 
 static int g_alphasort(const g_dirent **a, const g_dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
@@ -5311,6 +5761,30 @@ int mg_fd_shm_prot(int fd)
     int r = o && o->type == OBJ_MEM && o->shm ? o->shm_prot : -1;
     if (o) fd_put(o);
     return r;
+}
+
+bool mg_fd_shm_zero(int fd)
+{
+    gobj *o = fd_get(fd);
+    bool r = o && o->type == OBJ_MEM && o->shm && !o->shm_written;
+    if (o) fd_put(o);
+    return r;
+}
+
+bool mg_fd_shm_named(int fd, const char *name)
+{
+    gobj *o = fd_get(fd);
+    bool r = o && o->type == OBJ_MEM && o->shm && o->path && !strncmp(o->path, "/dev/ashmem/", 12) && !strcmp(o->path + 12, name);
+    if (o) fd_put(o);
+    return r;
+}
+
+char *mg_fd_shm_name(int fd)
+{
+    gobj *o = fd_get(fd);
+    char *name = o && o->type == OBJ_MEM && o->shm && o->path && !strncmp(o->path, "/dev/ashmem/", 12) && o->path[12] ? mg_strdup(o->path + 12) : NULL;
+    if (o) fd_put(o);
+    return name;
 }
 
 i64 mg_fd_shm_size(int fd)
@@ -6008,7 +6482,13 @@ static int g_dup3(int fd, int nfd, int flags)
     mg_lock_acquire(&g_io_lock);
     old = g_fds[nfd];
     g_fds[nfd] = o;
+    g_fork_fd_unavailable[nfd] = 0;
     g_cloexec[nfd] = (flags & G_O_CLOEXEC) != 0;
+    {
+        int scope = mg_ld_scope();
+        g_fd_process[nfd] = scope > 0 && scope < 256 && mg_bionic_process_pid(scope) ? (u8)scope : 0;
+    }
+    fd_made(nfd);
     mg_lock_release(&g_io_lock);
     if (old) fd_put(old);
     return nfd;
@@ -6336,7 +6816,10 @@ static int wait_ready(ready_check check, void *ctx, int timeout_ms, bool interru
             if (!left || until < left) left = until;
         }
         if (looks_itself && (!left || left > 5000000ull)) left = 5000000ull;
-        if (me.announced && (!left || left > IO_ANNOUNCED_LOOK_NS)) left = IO_ANNOUNCED_LOOK_NS;
+        if (me.announced) {
+            const u64 look = io_announced_look_ns();
+            if (!left || left > look) left = look;
+        }
         w = io_wait_as(&me, left);
         if (interruptible && w >= MG_FD_HANDLER_RAN) {
             result = -1;
@@ -6906,12 +7389,17 @@ static int g_futimes(int fd, const void *times)
     guest_times(times, true, &a, &m);
     return set_times(fd, NULL, a, m);
 }
-/* (And futimesat, which libcore's natives look up by name: Yandex Maps' log said it was not there.) */
+/*
+ * (And futimesat, which libcore's natives look up by name: Yandex Maps' log said it was not there.) A path of NULL is the
+ * file of `dirfd` itself, as Linux's futimesat has it: libcore's UnixNativeDispatcher.futimes is futimesat(fd, NULL, times),
+ * which java.nio.file.Files.setLastModifiedTime goes through, and that was taken for the current folder's descriptor
+ * (AT_FDCWD), which is no file's: every such call failed with EBADF, "Bad file descriptor" (issue #78).
+ */
 static int g_futimesat(int dirfd, const char *path, const void *times)
 {
     i64 a, m;
     guest_times(times, true, &a, &m);
-    return set_times(path ? dirfd : -100, path, a, m);
+    return set_times(dirfd, path, a, m);
 }
 /* utime: a struct utimbuf, two time_t of whole seconds. */
 static int g_utime(const char *path, const void *times)
@@ -6957,6 +7445,11 @@ static g_dir *g_opendir_said(const char *path) { g_dir *d = g_opendir(path); FIL
 const mg_sym mg_tab_io[] = {
     IO("open", g_open_said), IO("open64", g_open_said), IO("__open_2", g_open_2_said), IO("openat", g_openat_said), IO("openat64", g_openat_said),
     IO("__openat_2", g_openat_2_said), IO("creat", g_creat), IO("creat64", g_creat), IO("close", g_close),
+    IO("android_fdsan_create_owner_tag", g_fdsan_create_owner_tag), IO("android_fdsan_exchange_owner_tag", g_fdsan_exchange_owner_tag),
+    IO("android_fdsan_close_with_tag", g_fdsan_close_with_tag), IO("android_fdsan_get_owner_tag", g_fdsan_get_owner_tag),
+    IO("android_fdsan_get_tag_type", g_fdsan_get_tag_type), IO("android_fdsan_get_tag_value", g_fdsan_get_tag_value),
+    IO("android_fdsan_get_error_level", g_fdsan_get_error_level), IO("android_fdsan_set_error_level", g_fdsan_set_error_level),
+    IO("android_fdsan_set_error_level_from_property", g_fdsan_set_error_level_from_property),
 #if !MG_GUEST_LP64
     /* bionic's own system call behind open() and openat(), which the 32-bit ABIs' libc.so exports and dlsym finds there (the
        64-bit ABIs' has it local, in its .symtab only, and so does Megler's: tools/libc-so.py, INTERNAL). Its sibling ___close,
@@ -7000,10 +7493,10 @@ const mg_sym mg_tab_io[] = {
     IO("utimes", g_utimes), IO("lutimes", g_utimes), IO("futimes", g_futimes), IO("link", g_fail_link), IO("symlink", g_fail_link),
     IO("readlinkat", g_readlinkat_said), IO("symlinkat", g_symlinkat), IO("linkat", g_linkat), IO("chroot", g_chroot), IO("utimensat", g_utimensat), IO("futimens", g_futimens), IO("futimesat", g_futimesat),
     IO("umask", g_umask), IO("flock", g_flock),
-    IO("fchown", g_ok_fd),
+    IO("fchown", g_ok_fd), IO("fchownat", g_fchownat),
     IO("opendir", g_opendir_said), IO("fdopendir", g_fdopendir), IO("readdir", g_readdir), IO("readdir64", g_readdir),
     IO("readdir_r", g_readdir_r), IO("readdir64_r", g_readdir_r), IO("closedir", g_closedir), IO("rewinddir", g_rewinddir),
-    IO("telldir", g_telldir), IO("seekdir", g_seekdir), IO("dirfd", g_dirfd), IO("scandir", g_scandir), IO("scandir64", g_scandir),
+    IO("telldir", g_telldir), IO("seekdir", g_seekdir), IO("dirfd", g_dirfd), IO("scandir", g_scandir), IO("scandir64", g_scandir), IO("scandirat", g_scandirat), IO("scandirat64", g_scandirat),
     IO("ftw", g_ftw_fn), IO("ftw64", g_ftw_fn), IO("nftw", g_nftw), IO("nftw64", g_nftw),
     IO("alphasort", g_alphasort), IO("alphasort64", g_alphasort), IO("getdents64", g_getdents64),
     IO("pipe", g_pipe), IO("pipe2", g_pipe2), IO("eventfd", g_eventfd), IO("signalfd", g_signalfd), IO("memfd_create", g_memfd_create),

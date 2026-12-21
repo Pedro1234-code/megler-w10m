@@ -143,6 +143,9 @@ static void a32_far_jump(u8 *site, const u8 *piece)
 
 /* -------------------------------------------------- thread-pointer reads */
 
+/* Whether the register the host's thread block is read from carries other bits to clear first (mg_host.h). */
+#define TP_MASKED MG_GUEST_TP_MASKED
+
 static bool is_t32_tp_read(const u8 *p, int *reg)
 {
     u16 hw2;
@@ -161,6 +164,15 @@ static bool is_a32_tp_read(const u8 *p, int *reg)
     return *reg != 13 && *reg != 15;
 }
 
+#if defined(__QNXNTO__)
+/* SWP or SWPB (`swp{b}<cond> Rt, Rt2, [Rn]`, ARM) under a condition, none of its registers pc. */
+static bool is_cond_swp(u32 w)
+{
+    return (w & 0x0fb00ff0u) == 0x01000090u && (w >> 28) < 14 && ((w >> 16) & 15) != 15 && ((w >> 12) & 15) != 15 && (w & 15) != 15;
+}
+
+#endif
+
 /*
  * Island space the loader keeps for a library (ld/mg_ld.c, island_estimate, 16 bytes for each one counted): a thread
  * pointer's read its 12 bytes, and an ARM svc 0 the 32 of its way out, whether or not the library is one whose calls are
@@ -175,6 +187,9 @@ u32 mg_patch_count_tp_reads(const u8 *bytes, size_t size)
         if (is_t32_tp_read(bytes + i, &reg)) n++;
         else if (!(i & 3) && is_a32_tp_read(bytes + i, &reg)) n++;
         else if (!(i & 3) && mg_rd32(bytes + i) == 0xEF000000u) n += 2;
+#if defined(__QNXNTO__)
+        else if (!(i & 3) && is_cond_swp(mg_rd32(bytes + i))) n++;     /* (patch_cond_swp's 8 bytes) */
+#endif
     }
     return n;
 }
@@ -190,6 +205,46 @@ static bool in_code(const mg_lib *lib, const u8 *at, size_t n)
     return false;
 }
 
+/*
+ * The same through a chain of loads from a fixed address (mg_guest_tp_chain: QNX), `count` offsets after the first load:
+ *
+ *     movw reg, #lo(start) ; movt reg, #hi(start) ; ldr reg, [reg] ; ldr reg, [reg, #offsets[i]]... ; b back
+ *
+ * Only `reg` changes, as with the coprocessor read: no flags, no other register.
+ */
+static bool patch_tp_read_chain(mg_lib *lib, u8 *site, bool thumb, int reg, mg_addr start, const u32 *offsets, int count)
+{
+    u32 lo = (u32)start & 0xFFFF, hi = (u32)start >> 16, r = (u32)reg;
+    size_t size = 8 + 4 * (size_t)(count + 1) + 4;
+    u8 *tr = mg_island_alloc(lib, (mg_addr)site, size, thumb ? (1u << 24) - 32 : (1u << 25) - 32);
+    u8 *p;
+    int i;
+    if (!tr) return false;
+    p = tr;
+    if (thumb) {
+        /* movw (T3) / movt (T1): imm16 = imm4:i:imm3:imm8 */
+        mg_wr16(p + 0, (u16)(0xF240 | ((lo >> 1) & 0x400) | (lo >> 12)));
+        mg_wr16(p + 2, (u16)(((lo << 4) & 0x7000) | (r << 8) | (lo & 0xFF)));
+        mg_wr16(p + 4, (u16)(0xF2C0 | ((hi >> 1) & 0x400) | (hi >> 12)));
+        mg_wr16(p + 6, (u16)(((hi << 4) & 0x7000) | (r << 8) | (hi & 0xFF)));
+        p += 8;
+        for (i = -1; i < count; i++) {
+            mg_wr16(p, (u16)(0xF8D0 | r));                         /* ldr.w reg, [reg, #imm12] */
+            mg_wr16(p + 2, (u16)((r << 12) | (i < 0 ? 0 : offsets[i])));
+            p += 4;
+        }
+        return t32_b_w(p, (mg_addr)p, (mg_addr)site + 4) && t32_b_w(site, (mg_addr)site, (mg_addr)tr);
+    }
+    mg_wr32(p + 0, 0xE3000000u | ((lo >> 12) << 16) | (r << 12) | (lo & 0xFFF));  /* movw */
+    mg_wr32(p + 4, 0xE3400000u | ((hi >> 12) << 16) | (r << 12) | (hi & 0xFFF));  /* movt */
+    p += 8;
+    for (i = -1; i < count; i++) {
+        mg_wr32(p, 0xE5900000u | (r << 16) | (r << 12) | (i < 0 ? 0 : offsets[i]));  /* ldr reg, [reg, #imm12] */
+        p += 4;
+    }
+    return a32_b(p, (mg_addr)p, (mg_addr)site + 4) && a32_b(site, (mg_addr)site, (mg_addr)tr);
+}
+
 /* One read made a branch to the island, which reads the guest's thread pointer: false when it could not be. */
 /* The tests' way to the far form without a library of 64 MB: no island taken to be in a branch's reach. */
 static bool g_far_only;
@@ -197,23 +252,42 @@ void mg_patch_set_far_only(bool on) { g_far_only = on; }
 
 static bool patch_tp_read(mg_lib *lib, u8 *site, bool thumb, int reg)
 {
-    u32 opc2 = 0, offset = 0;
+    u32 opc2 = 0, offset = 0, offsets[3];
+    mg_addr start = 0;
+    int count = 0;
     u8 *tr;
+    u8 *at;
+    if (mg_guest_tp_chain(&start, offsets, &count) && count >= 0 && count <= 3)
+        return patch_tp_read_chain(lib, site, thumb, reg, start, offsets, count);
     if (!mg_guest_tp_where(&opc2, &offset) || g_far_only) return false;
-    tr = mg_island_alloc(lib, (mg_addr)site, 12, thumb ? (1u << 24) - 16 : (1u << 25) - 16);
+    tr = mg_island_alloc(lib, (mg_addr)site, TP_MASKED ? 16 : 12, thumb ? (1u << 24) - 16 : (1u << 25) - 16);
     if (!tr) return false;
+    at = tr;
     if (thumb) {
-        /* mrc p15, 0, reg, c13, c0, opc2 ; ldr.w reg, [reg, #offset] ; b.w back */
-        mg_wr16(tr + 0, 0xEE1D);
-        mg_wr16(tr + 2, (u16)((reg << 12) | 0x0F10 | (opc2 << 5)));
-        mg_wr16(tr + 4, (u16)(0xF8D0 | reg));
-        mg_wr16(tr + 6, (u16)((reg << 12) | offset));
+        /* mrc p15, 0, reg, c13, c0, opc2 ; [bic.w reg, reg, #3 ;] ldr.w reg, [reg, #offset] ; b.w back */
+        mg_wr16(at + 0, 0xEE1D);
+        mg_wr16(at + 2, (u16)((reg << 12) | 0x0F10 | (opc2 << 5)));
+        at += 4;
+        if (TP_MASKED) {
+            mg_wr16(at + 0, (u16)(0xF020 | reg));
+            mg_wr16(at + 2, (u16)((reg << 8) | 3));
+            at += 4;
+        }
+        mg_wr16(at + 0, (u16)(0xF8D0 | reg));
+        mg_wr16(at + 2, (u16)((reg << 12) | offset));
+        at += 4;
         /* The site is untouched when its own branch could not be encoded (it is written last). */
-        return t32_b_w(tr + 8, (mg_addr)tr + 8, (mg_addr)site + 4) && t32_b_w(site, (mg_addr)site, (mg_addr)tr);
+        return t32_b_w(at, (mg_addr)at, (mg_addr)site + 4) && t32_b_w(site, (mg_addr)site, (mg_addr)tr);
     }
-    mg_wr32(tr + 0, 0xEE1D0F10u | ((u32)reg << 12) | (opc2 << 5));
-    mg_wr32(tr + 4, 0xE5900000u | ((u32)reg << 16) | ((u32)reg << 12) | offset);
-    return a32_b(tr + 8, (mg_addr)tr + 8, (mg_addr)site + 4) && a32_b(site, (mg_addr)site, (mg_addr)tr);
+    mg_wr32(at, 0xEE1D0F10u | ((u32)reg << 12) | (opc2 << 5));
+    at += 4;
+    if (TP_MASKED) {
+        mg_wr32(at, 0xE3C00003u | ((u32)reg << 16) | ((u32)reg << 12));   /* bic reg, reg, #3 */
+        at += 4;
+    }
+    mg_wr32(at, 0xE5900000u | ((u32)reg << 16) | ((u32)reg << 12) | offset);
+    at += 4;
+    return a32_b(at, (mg_addr)at, (mg_addr)site + 4) && a32_b(site, (mg_addr)site, (mg_addr)tr);
 }
 
 /*
@@ -233,21 +307,59 @@ static bool patch_tp_read_far(mg_lib *lib, u8 *site, int reg)
     u32 opc2 = 0, offset = 0, n;
     u8 *piece;
     if (!lib->go || !in_code(lib, site, 8) || !mg_guest_tp_where(&opc2, &offset)) return false;
-    piece = mg_island_alloc(lib, 0, 28, 0);
+    u8 *body;
+    piece = mg_island_alloc(lib, 0, TP_MASKED ? 32 : 28, 0);
     if (!piece) return false;
-    mg_wr32(piece + 0, 0xEE1D0F10u | ((u32)reg << 12) | (opc2 << 5));
-    mg_wr32(piece + 4, 0xE5900000u | ((u32)reg << 16) | ((u32)reg << 12) | offset);
-    n = a32_moved(piece + 8, mg_rd32(site + 4), (mg_addr)site + 4, piece + 24);
+    body = piece;
+    mg_wr32(body, 0xEE1D0F10u | ((u32)reg << 12) | (opc2 << 5));
+    body += 4;
+    if (TP_MASKED) {
+        mg_wr32(body, 0xE3C00003u | ((u32)reg << 16) | ((u32)reg << 12));   /* bic reg, reg, #3: iOS's TPIDRURO */
+        body += 4;
+    }
+    mg_wr32(body, 0xE5900000u | ((u32)reg << 16) | ((u32)reg << 12) | offset);
+    body += 4;
+    n = a32_moved(body, mg_rd32(site + 4), (mg_addr)site + 4, body + 16);
     /* (A piece not used stays in the island: a few bytes nothing jumps to.) */
     if (!n) return false;
-    mg_wr32(piece + 8 + n, 0xE51FF004u);        /* ldr pc, [pc, #-4] */
-    mg_wr32(piece + 12 + n, (u32)(mg_addr)site + 8);
+    mg_wr32(body + n, 0xE51FF004u);             /* ldr pc, [pc, #-4] */
+    mg_wr32(body + 4 + n, (u32)(mg_addr)site + 8);
     a32_far_jump(site, piece);
     /* (Addresses of this copy's own, which another copy's differ in: ld/mg_ld_text.c.) */
-    mg_patch_abs(lib, piece + 12 + n);
-    if (n == 8) mg_patch_abs(lib, piece + 24);
+    mg_patch_abs(lib, body + 4 + n);
+    if (n == 8) mg_patch_abs(lib, body + 16);
     mg_patch_abs(lib, site + 4);
     lib->stats.far_sites++;
+    return true;
+}
+
+/*
+ * A read no island is in reach of, and no far form for (any library's Thumb read, an ARM one outside Go's): made a trap the
+ * fault handler answers, as a system call's -- udf #0xa8 (in Thumb followed by a nop, the read's second halfword), the
+ * register made the guest's thread pointer there, and the thread on after the read (mg_patch_tp_target). Each read so is a
+ * fault, which is slow, but it reads what it must. Left as it was, it read the host's TPIDRURO, a processor's number on
+ * Windows: Roblox's libroblox.so (76 MB, Thumb, whose reads in its middle no branch from the islands below and above it
+ * reaches) read through 0 + 8 as it started (issue #82, 0.1.0.850). The library's other copies have it where this one has
+ * (ld/mg_ld_text.c keeps each trap's register).
+ */
+static bool trap_tp_read(mg_lib *lib, u8 *site, bool thumb, int reg)
+{
+    mg_svc_site *s = (mg_svc_site *)malloc(sizeof(*s));
+    if (!s) return false;
+    s->pc = (mg_addr)site | (thumb ? 1u : 0u);
+    s->watched = false;
+    s->tp_reg = (i8)reg;
+    s->use = 0;
+    s->use_offset = 0;
+    s->next = lib->svc_sites;
+    lib->svc_sites = s;
+    if (thumb) {
+        mg_wr16(site, 0xDEA8);
+        mg_wr16(site + 2, 0xBF00);
+    } else {
+        mg_wr32(site, 0xE7F00AF8u);
+    }
+    lib->stats.tp_trapped++;
     return true;
 }
 
@@ -264,6 +376,11 @@ static void patch_tp_reads(mg_lib *lib, u8 *seg, size_t size)
             if (!thumb && patch_tp_read_far(lib, site, reg)) {
                 lib->stats.tp_reads++;
                 i += 6;
+                continue;
+            }
+            if (trap_tp_read(lib, site, thumb, reg)) {
+                lib->stats.tp_reads++;
+                i += 2;
                 continue;
             }
             lib->stats.tp_reads_failed++;
@@ -596,12 +713,13 @@ static void patch_svc(mg_lib *lib, u8 *seg, size_t size)
 }
 
 static bool written_svc_target(mg_addr pc, mg_addr *target);
+static bool copied_svc_target(mg_addr pc, mg_addr *target);
 
 bool mg_patch_svc_target(mg_addr pc, mg_addr *target)
 {
     mg_lib *lib = mg_ld_lib_of((const void *)pc);
     mg_svc_site *site;
-    if (!lib) return written_svc_target(pc, target);
+    if (!lib) return written_svc_target(pc, target) || copied_svc_target(pc, target);
     for (site = lib->svc_sites; site; site = site->next) {
         bool thumb = (site->pc & 1) != 0;
         if ((site->pc & ~(mg_addr)1) != pc || site->tp_reg >= 0) continue;
@@ -612,8 +730,9 @@ bool mg_patch_svc_target(mg_addr pc, mg_addr *target)
         *target = (pc + (thumb ? 2 : 4)) | (thumb ? 1u : 0u);
         return true;
     }
-    /* (A site in code its init function unpacked, walked as code an app writes: kept by address, mg_patch_unpacked.) */
-    return lib->packed && written_svc_target(pc, target);
+    /* (A site in code its init function unpacked, walked as code an app writes: kept by address, mg_patch_unpacked; or a
+       copy of one of ours, below.) */
+    return written_svc_target(pc, target) || copied_svc_target(pc, target);
 }
 
 bool mg_patch_tp_target(mg_addr pc, int *reg, mg_addr *target)
@@ -622,7 +741,10 @@ bool mg_patch_tp_target(mg_addr pc, int *reg, mg_addr *target)
     mg_svc_site *site;
     if (!lib) return false;
     for (site = lib->svc_sites; site; site = site->next) {
-        if ((site->pc & ~(mg_addr)1) != pc || site->tp_reg < 0 || !site->watched) continue;
+        bool thumb = (site->pc & 1) != 0;
+        if ((site->pc & ~(mg_addr)1) != pc || site->tp_reg < 0 || (!site->watched && site->use)) continue;
+        /* A watched one at its breakpoint, as the file has it; a trapped one where its trap still is (trap_tp_read). */
+        if (!site->watched && (thumb ? mg_rd16((const void *)pc) != 0xDEA8 : mg_rd32((const void *)pc) != 0xE7F00AF8u)) return false;
         *reg = site->tp_reg;
         *target = (pc + 4) | (site->pc & 1);
         return true;
@@ -895,6 +1017,132 @@ void mg_patch_code_forget(const u8 *p, size_t size)
     mg_lock_acquire(&g_written_lock);
     written_drop(p, size, true);
     mg_lock_release(&g_written_lock);
+}
+
+
+/*
+ * A trap of ours where no site of it was recorded: code an app copied out of its library, after the loader had made the
+ * library's svc the trap, into memory of its own, and ran there. A packer's stub copies itself so before it maps over its
+ * own image to unpack what it holds there: APKPure's libapi_cfas.so and Siralim Ultimate's libSignatureKiller.so (one
+ * packer, the same bytes: movs r7, #0xc0; udf #0xa6 -- the copy's mmap2 of the library's own pages, MAP_FIXED) mapped 140
+ * to 480 KB read, write and execute, copied, and stopped at the trap's SIGILL, which no recorded site answered (issues
+ * #41 and #97, 0.1.0.850). The memory was never made executable by mprotect, which would have had it walked
+ * (mg_patch_code_written): it was so from its mmap, and what it holds there is ours.
+ *
+ * So a trap at an address no site has is answered as the site it is a copy of: one of a library's recorded traps (not a
+ * watched svc, not a thread-pointer read) of the same instruction set whose bytes around it -- up to twelve before and
+ * four after, within the copy's page -- are the copy's, the trap among them. An app's own udf #0xa6 with sixteen bytes of
+ * our code around it is no app's. And as the copy's first call may be the one that maps over the library (that one is),
+ * after which the library's bytes are no longer there to compare with, every other site of the library is looked for at
+ * the same distance at once, and each found so is kept too. The copies are kept as sites written there (written_add) and
+ * let go as the app unmaps them or writes over their traps, as such sites are.
+ */
+
+/* Whether the page at `page` can be read: committed and not PROT_NONE (where the host cannot tell, whether it can be written). */
+static bool copy_page_readable(const u8 *page)
+{
+    bool committed = false;
+    int prot = -1;
+    if (mg_mem_page_state(page, &committed, &prot)) return committed && prot > 0;
+    return mg_mem_writable(page) == 1;
+}
+
+/* Whether the trap at `c` (readable, `len` bytes) is a copy of the one at `s`, a site of `lib`'s: their bytes around them alike. */
+static bool copy_of_site(const mg_lib *lib, const u8 *s, const u8 *c, u32 len)
+{
+    u32 in_page = (u32)((mg_addr)c & (MG_PAGE - 1)), before, after;
+    if (in_page + len > MG_PAGE) return false;
+    before = in_page < 12 ? in_page : 12;
+    after = MG_PAGE - in_page - len < 4 ? (u32)(MG_PAGE - in_page - len) : 4;
+    if (before + after < 8 || s - before < lib->map || s + len + after > lib->map + lib->map_size) return false;
+    return !memcmp(s - before, c - before, before + len + after);
+}
+
+/*
+ * A trap of ours that no recorded trap's surroundings match, where the code before it numbers a system call as a stub does:
+ * r7 set within the instructions just before it, nothing between that ends the flow (t_svc_numbered, a_svc_numbered).
+ * Siralim Ultimate's libSignatureKiller.so (0.1.0.884, compatibility report #163) copied its stub, ARM code, and its first
+ * trap there was matched and three others found at the same distance -- but its cacheflush (mov r7, #2; orr r7, r7,
+ * #0xf0000; udf #0xa6), run once the stub had mapped over the library and unpacked into it, was none of them, and with the
+ * library's bytes gone no site could be matched any more: an illegal instruction, and the app ended. On Android the copy
+ * holds the svc, which makes the call; such a trap is answered as one too (the number in r7, as for every trap), kept as a
+ * site written there. An app's own udf #0xa6 just after setting r7 is no app's.
+ */
+static bool copied_numbered_trap(const u8 *p, bool thumb, mg_addr *target)
+{
+    const u8 *page = (const u8 *)MG_ALIGN_DOWN((mg_addr)p, (mg_addr)MG_PAGE), *base = page;
+    bool numbered, kept;
+    static volatile i32 said;
+    if ((size_t)(p - page) < 32 && copy_page_readable(page - MG_PAGE)) base = page - MG_PAGE;
+    if (p - base < 4) return false;
+    numbered = thumb ? t_svc_numbered(base, (size_t)(p - base)) : a_svc_numbered(base, (size_t)(p - base));
+    if (!numbered) return false;
+    mg_lock_acquire(&g_written_lock);
+    {
+        u32 i = written_at((mg_addr)p);
+        kept = (i < g_written_n && (g_written[i] & ~(mg_addr)1) == (mg_addr)p) || written_add((mg_addr)p | (thumb ? 1u : 0u));
+    }
+    mg_lock_release(&g_written_lock);
+    if (mg_atomic_add(&said, 1) <= 4)
+        mg_info("ld: a trap of ours at %p, in code no library's site of it was found copied to, after a system call's number: "
+                "answered as the system call it was%s", (const void *)p, kept ? "" : " (not kept: no memory)");
+    *target = ((mg_addr)p + (thumb ? 2 : 4)) | (thumb ? 1u : 0u);
+    return true;
+}
+
+static bool copied_svc_target(mg_addr pc, mg_addr *target)
+{
+    const u8 *p = (const u8 *)pc;
+    bool thumb;
+    u32 len, added = 0;
+    mg_lib *lib, *from = NULL;
+    const u8 *of = NULL;
+    if (mg_rd16(p) == 0xDEA6) thumb = true;
+    else if (!(pc & 3) && mg_rd32(p) == 0xE7F00AF6u) thumb = false;
+    else return false;
+    len = thumb ? 2 : 4;
+    for (lib = mg_ld_first_lib(); lib && !from; lib = lib->next) {
+        mg_svc_site *site;
+        for (site = lib->svc_sites; site && !from; site = site->next) {
+            const u8 *s = (const u8 *)(site->pc & ~(mg_addr)1);
+            if (site->watched || site->tp_reg >= 0 || ((site->pc & 1) != 0) != thumb || s == p) continue;
+            if (copy_of_site(lib, s, p, len)) {
+                from = lib;
+                of = s;
+            }
+        }
+    }
+    if (!from) return copied_numbered_trap(p, thumb, target);
+    mg_lock_acquire(&g_written_lock);
+    {
+        mg_svc_site *site;
+        const u8 *seen = NULL;
+        bool readable = false;
+        mg_addr delta = (mg_addr)(p - of);
+        for (site = from->svc_sites; site; site = site->next) {
+            const u8 *s = (const u8 *)(site->pc & ~(mg_addr)1), *c = (const u8 *)((mg_addr)s + delta), *page = (const u8 *)MG_ALIGN_DOWN((mg_addr)c, (mg_addr)MG_PAGE);
+            bool t = (site->pc & 1) != 0;
+            u32 n = t ? 2 : 4, i;
+            if (site->watched || site->tp_reg >= 0) continue;
+            if (page != seen) {
+                seen = page;
+                readable = c == p || copy_page_readable(page);
+            }
+            if (!readable || (t ? mg_rd16(c) != 0xDEA6 : ((mg_addr)c & 3) || mg_rd32(c) != 0xE7F00AF6u) || !copy_of_site(from, s, c, n)) continue;
+            i = written_at((mg_addr)c);
+            if (i < g_written_n && (g_written[i] & ~(mg_addr)1) == (mg_addr)c) continue;
+            if (written_add((mg_addr)c | (t ? 1u : 0u))) added++;
+        }
+    }
+    mg_lock_release(&g_written_lock);
+    {
+        static volatile i32 said;
+        if (mg_atomic_add(&said, 1) <= 4)
+            mg_info("ld: %s: its system call at +0x%x, our trap and all, copied to %p and run there: answered as in the library, and %u of "
+                    "its traps found copied likewise", from->name, (unsigned)(of - from->base), (void *)p, (unsigned)added);
+    }
+    *target = (pc + len) | (thumb ? 1u : 0u);
+    return true;
 }
 
 /* ------------------------------------------------ libraries left as the file has them */
@@ -1187,6 +1435,50 @@ static void watch_segment(mg_lib *lib, u8 *seg, size_t size, bool stops)
     if (svc || tp) mg_gthreads_arm_breakpoints();
 }
 
+#if defined(__QNXNTO__)
+/*
+ * SWP under a condition. On QNX the processor runs SWP itself (the core's emulation is never reached) and exchanges even
+ * when the condition fails (probe/swpprobe.c: swpne after a compare of a register with itself still exchanged). So each
+ * conditional one becomes a branch under its condition to the island, where the same SWP stands unconditional, and a
+ * branch back: a failed condition skips it, as the architecture says.
+ */
+/*
+ * Whether `at` is inside a function of the library's in ARM state, as its symbols say (an even address, a size). A word of
+ * Thumb code or of data can read as a conditional SWP -- libjavacore.so's Thumb code had four such, and rewriting them
+ * broke ICU's code under it (a stack check failed in libicuuc.so) -- so only ARM functions' words are taken as SWPs.
+ */
+static bool in_arm_function(const mg_lib *lib, const u8 *at)
+{
+    u32 v = (u32)(at - lib->base), i;
+    if (!lib->symtab) return false;
+    for (i = 1; i < lib->nsyms; i++) {
+        const ElfW(Sym) *s = &lib->symtab[i];
+        if (s->st_shndx == SHN_UNDEF || ELF_ST_TYPE(s->st_info) != STT_FUNC || (s->st_value & 1) || !s->st_size) continue;
+        if (v >= s->st_value && v - s->st_value < s->st_size) return true;
+    }
+    return false;
+}
+
+static void patch_cond_swp(mg_lib *lib, u8 *seg, size_t size)
+{
+    size_t i;
+    u32 done = 0;
+    for (i = (size_t)(MG_ALIGN_UP((mg_addr)seg, 4) - (mg_addr)seg); i + 4 <= size; i += 4) {
+        u8 *site = seg + i, *tr;
+        u32 w = mg_rd32(site);
+        i32 off;
+        if (!is_cond_swp(w) || !in_code(lib, site, 4) || !in_arm_function(lib, site)) continue;
+        tr = mg_island_alloc(lib, (mg_addr)site, 8, (1u << 25) - 16);
+        if (!tr) continue;
+        mg_wr32(tr, (w & 0x0fffffffu) | 0xE0000000u);
+        if (!a32_b(tr + 4, (mg_addr)tr + 4, (mg_addr)site + 4)) continue;
+        off = (i32)((mg_addr)tr - ((mg_addr)site + 8));
+        mg_wr32(site, (w & 0xF0000000u) | 0x0A000000u | (((u32)off >> 2) & 0x00FFFFFFu));
+        done++;
+    }
+    if (done) mg_info("ld: %s: %u SWP under a condition made a branch under it (QNX runs SWP whatever its condition)", lib->name, (unsigned)done);
+}
+#endif
 /* What the patch of a library depends on beside its bytes (ld/mg_ld_text.c: copies share it only where it is the same). */
 u32 mg_patch_env(const mg_lib *lib)
 {
@@ -1316,6 +1608,9 @@ void mg_patch_segment(mg_lib *lib, u8 *seg, size_t size)
     patch_plt(lib, seg, size);
     patch_tp_reads(lib, seg, size);
     patch_svc(lib, seg, size);
+#if defined(__QNXNTO__)
+    patch_cond_swp(lib, seg, size);
+#endif
 }
 
 /* ------------------------------------------------------ unresolved imports */
@@ -1336,7 +1631,7 @@ mg_addr mg_patch_unresolved_stub(mg_lib *lib, const char *name)
     mg_wr16(st + 4, 0xF8DF);           /* ldr.w pc, [pc, #4] */
     mg_wr16(st + 6, 0xF004);
     mg_wr32(st + 8, (u32)(mg_addr)name);
-    mg_wr32(st + 12, (u32)(mg_addr)unresolved_called);
+    mg_wr32(st + 12, (u32)(mg_addr)mg_host_entry((void *)unresolved_called));
     return (mg_addr)st | 1u;
 #else
     (void)lib; (void)name; (void)unresolved_called;

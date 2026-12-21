@@ -1,11 +1,12 @@
 /* The runtime's interface to the rest of the core: starting it, adding DEX files, calling into it from C. See mg_dvm.h. */
+#include "../artvm/mg_artvm.h"
 #include "mg_dvm_internal.h"
 #include "../mg_core.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
-bool mg_dvm_running(void) { return g_dvm.running; }
+bool mg_dvm_running(void) { return mg_artvm_routed() ? mg_artvm_on() : g_dvm.running; }
 
 static bool g_counting;
 static void set_slow(void) { g_dvm.slow = (g_dvm.trace >= 3 || g_dvm.step_limit || g_counting || g_dvm.profiling) ? 1 : 0; }
@@ -154,7 +155,11 @@ bool mg_dvm_add_dex_scope(const void *data, size_t size, const char *label, int 
     return true;
 }
 
-bool mg_dvm_add_dex(const void *data, size_t size, const char *label) { return add_dex(data, size, label, !g_dvm.running); }
+bool mg_dvm_add_dex(const void *data, size_t size, const char *label)
+{
+    MG_ART_ROUTE((mg_warn("art: a DEX file from memory (%s) is not given to ART yet", label ? label : "?"), false));
+    return add_dex(data, size, label, !g_dvm.running);
+}
 
 bool mg_dvm_add_dex_lazy(const void *data, size_t size, const char *label, int scope, const char *map_path, u64 map_at, char *names, size_t names_size)
 {
@@ -191,7 +196,58 @@ static bool add_dex_file(const char *path, bool boot)
     return true;
 }
 
-bool mg_dvm_add_dex_file(const char *path) { return add_dex_file(path, !g_dvm.running); }
+bool mg_dvm_add_dex_file(const char *path)
+{
+    MG_ART_ROUTE(mg_artvm_add_path(path));
+    return add_dex_file(path, !g_dvm.running);
+}
+
+/*
+ * The shared libraries' DEX files the app has on its class path (android.test.base: mg_java.c, add_shared_libraries), their
+ * bytes kept for the class scopes of the app's other processes (megler.Processes), whose loaders are made over its APK alone:
+ * WeChat's ":push" made its Application with Tinker's code, whose static initialiser names junit.framework.Assert, and the
+ * process ended at every start on "NoClassDefFoundError: junit/framework/Assert" while its main process had the class
+ * (issue #80). On Android every process of the app has the same class path. The bytes are the dex's for good, one copy for all.
+ */
+#define MAX_APP_LIBRARIES 4
+static struct { u8 *data; size_t size; char label[64]; } g_app_libraries[MAX_APP_LIBRARIES];
+static int g_napp_libraries;
+
+bool mg_dvm_add_app_library_file(const char *path)
+{
+    MG_ART_ROUTE(mg_artvm_add_app_library(path));
+    size_t size = 0;
+    u8 *data = mg_file_read_all(path, &size);
+    const char *slash = strrchr(path, '/'), *label = slash ? slash + 1 : path;
+    if (!data) {
+        mg_warn("dvm: %s cannot be read", path);
+        return false;
+    }
+    if (!add_dex(data, size, label, !g_dvm.running)) {
+        free(data);
+        return false;
+    }
+    mg_dvm_lock();
+    if (g_napp_libraries < MAX_APP_LIBRARIES) {
+        g_app_libraries[g_napp_libraries].data = data;
+        g_app_libraries[g_napp_libraries].size = size;
+        mg_strlcpy(g_app_libraries[g_napp_libraries].label, label, sizeof(g_app_libraries[0].label));
+        g_napp_libraries++;
+    }
+    mg_dvm_unlock();
+    return true;
+}
+
+int mg_dvm_add_app_libraries_scope(int scope)
+{
+    int i, n, added = 0;
+    mg_dvm_lock();
+    n = g_napp_libraries;
+    mg_dvm_unlock();
+    for (i = 0; i < n; i++)
+        if (mg_dvm_add_dex_scope(g_app_libraries[i].data, g_app_libraries[i].size, g_app_libraries[i].label, scope)) added++;
+    return added;
+}
 
 /* A boot class path file is mapped where the host can map it: its pages are the file's, there when touched, and no copy of 11 MB is kept. */
 static u64 g_boot_viewed;
@@ -214,7 +270,11 @@ static bool g_libcore_natives;
 
 bool mg_dvm_libcore_natives(void) { return g_libcore_natives; }
 
-void mg_dvm_app_follows(void) { g_dvm.app_follows = true; }
+void mg_dvm_app_follows(void)
+{
+    MG_ART_ROUTE_VOID(mg_artvm_app_follows());
+    g_dvm.app_follows = true;
+}
 bool mg_dvm_class_is_app(const mg_dvm_class *c) { return c && c->dex && c->dex->app; }
 
 static void give_loader(mg_dvm_class *c, void *user)
@@ -228,12 +288,18 @@ static void give_loader(mg_dvm_class *c, void *user)
 
 void mg_dvm_set_app_loader(mg_jobj *loader)
 {
+    MG_ART_ROUTE_VOID(mg_artvm_set_app_loader(loader));
     g_dvm.app_loader = loader;
     if (g_dvm.libcore) mg_dvm_each_linked(give_loader, loader);
 }
 
 bool mg_dvm_start_android(const char *root)
 {
+#if MG_ARCH_ARM32
+    /* Android's own runtime in its place unless the flag dvm says otherwise (docs/ART-PLAN.md): started when first
+     * needed (mg_artvm.h). */
+    if (mg_artvm_flagged()) return mg_artvm_prepare(root);
+#endif
     static const char *const names[] = { "megler-libcore", "core-oj", "core-libart", "conscrypt", "okhttp", "bouncycastle", "apache-xml" };
     const char *paths[MG_COUNT(names)];
     char *made[MG_COUNT(names)], *crypto;
@@ -396,6 +462,7 @@ bool mg_dvm_string_init(const char *sig, const mg_jvalue *args, mg_jobj **out)
 
 bool mg_dvm_call_static(const char *cls, const char *name, const char *sig, const mg_jvalue *args, mg_jvalue *ret)
 {
+    MG_ART_ROUTE(mg_artvm_call_static(cls, name, sig, args, ret));
     mg_dvm_class *c = mg_dvm_find_class(cls);
     mg_dvm_method *m;
     if (!c) return false;
@@ -408,6 +475,7 @@ bool mg_dvm_call_static(const char *cls, const char *name, const char *sig, cons
 
 bool mg_dvm_call_virtual(mg_jobj *self, const char *name, const char *sig, const mg_jvalue *args, mg_jvalue *ret)
 {
+    MG_ART_ROUTE(mg_artvm_call_virtual(self, name, sig, args, ret));
     mg_dvm_class *c;
     mg_dvm_method *m;
     if (!self || !self->dvm) return mg_dvm_throw("java/lang/NullPointerException", "Attempt to invoke virtual method '%s%s' on a null object reference", name, sig);
@@ -420,6 +488,7 @@ bool mg_dvm_call_virtual(mg_jobj *self, const char *name, const char *sig, const
 
 mg_jobj *mg_dvm_new(const char *cls, const char *ctor_sig, const mg_jvalue *args)
 {
+    MG_ART_ROUTE(mg_artvm_new(cls, ctor_sig, args));
     mg_dvm_class *c = mg_dvm_find_class(cls);
     mg_dvm_method *ctor;
     mg_jobj *o;
@@ -437,6 +506,7 @@ mg_jobj *mg_dvm_new(const char *cls, const char *ctor_sig, const mg_jvalue *args
 
 mg_jobj *mg_dvm_class_object(const char *cls)
 {
+    MG_ART_ROUTE(mg_artvm_class_object(cls));
     mg_dvm_class *c = mg_dvm_find_class(cls);
     return c ? mg_dvm_mirror(c) : NULL;
 }
@@ -445,6 +515,7 @@ const char *mg_dvm_class_name(const mg_jobj *o) { return !o ? "null" : o->dvm ? 
 
 bool mg_dvm_instance_of(mg_jobj *o, const char *cls)
 {
+    MG_ART_ROUTE(mg_artvm_instance_of(o, cls));
     mg_dvm_class *c;
     if (!o || !o->dvm || !mg_dvm_class_exists(cls)) return false;
     c = mg_dvm_find_class(cls);
@@ -465,6 +536,7 @@ static mg_jvalue *static_slot(const char *cls, const char *name)
 
 bool mg_dvm_get_static(const char *cls, const char *name, mg_jvalue *out)
 {
+    MG_ART_ROUTE(mg_artvm_get_static(cls, name, out));
     mg_jvalue *slot = static_slot(cls, name);
     if (slot) *out = *slot;
     return slot != NULL;
@@ -472,6 +544,7 @@ bool mg_dvm_get_static(const char *cls, const char *name, mg_jvalue *out)
 
 bool mg_dvm_set_static(const char *cls, const char *name, mg_jvalue v)
 {
+    MG_ART_ROUTE(mg_artvm_set_static(cls, name, v));
     mg_jvalue *slot = static_slot(cls, name);
     if (slot) *slot = v;
     return slot != NULL;
@@ -486,6 +559,7 @@ static mg_jvalue *instance_slot(mg_jobj *o, const char *name)
 
 bool mg_dvm_get_field(mg_jobj *o, const char *name, mg_jvalue *out)
 {
+    MG_ART_ROUTE(mg_artvm_get_field(o, name, out));
     mg_jvalue *slot = instance_slot(o, name);
     if (slot) *out = *slot;
     return slot != NULL;
@@ -493,6 +567,7 @@ bool mg_dvm_get_field(mg_jobj *o, const char *name, mg_jvalue *out)
 
 bool mg_dvm_set_field(mg_jobj *o, const char *name, mg_jvalue v)
 {
+    MG_ART_ROUTE(mg_artvm_set_field(o, name, v));
     mg_jvalue *slot = instance_slot(o, name);
     if (slot) *slot = v;
     return slot != NULL;

@@ -94,8 +94,31 @@ void mg_java_media_set_host(const megler_codec_host *host);
 typedef struct mg_mcodec mg_mcodec;
 typedef struct mg_mframe mg_mframe;
 bool mg_mcodec_supported(const char *mime);
+/* How large and how fast a picture decoder's pictures may be (megler_codec_host.limits), the longer side first; 1920 x
+   1088 at 30 where the shell cannot say. */
+void mg_mcodec_limits(const char *mime, megler_codec_limits *out);
+/*
+ * Whether the phone decodes MEGLER_CODEC_H264 or _H265 on its graphics processor, by the shell's limits (their `hardware`:
+ * on Windows, a DXVA decoder profile of that kind): 1 yes, 0 no, -1 where the shell cannot say (no limits from it). Said
+ * once in the log ("media: the phone decodes H.265 on its graphics processor: no"). After mg_java_media_set_host.
+ */
+int mg_mcodec_gpu_decodes(int kind);
+/*
+ * Compatibility profiles (mg_java_compat.c): what Megler tells a known app of its own accord on a phone where it needs it
+ * (TikTok Lite where no H.265 is decoded on the graphics processor). Decided for the app's package before its runtime
+ * starts, after mg_java_media_set_host and the flags string-swap- (its string swaps follow theirs); said in the log; off
+ * with the flag no-compat-profile. Then the name of the one applied (NULL: none), its API level (0: none) and its system
+ * properties, the user's props.txt to go over them.
+ */
+void mg_java_compat_decide(const char *package);
+const char *mg_java_compat_name(void);
+int mg_java_compat_sdk(void);
+void mg_java_compat_props_each(void (*fn)(const char *name, const char *value, void *user), void *user);
 mg_mcodec *mg_mcodec_create(const char *mime);
 bool mg_mcodec_configure(mg_mcodec *c, i32 width, i32 height, i32 rate, i32 channels, const u8 *const csd[3], const size_t csd_size[3]);
+/* AAC's DRC keys (aac-target-ref-level, aac-encoded-target-level, aac-drc-cut-level, aac-drc-boost-level,
+   aac-drc-heavy-compression, aac-drc-effect-type), before configure; INT32_MIN for one the format has not. */
+void mg_mcodec_set_drc(mg_mcodec *c, const i32 v[6]);
 void mg_mcodec_decode(mg_mcodec *c, const u8 *data, size_t size, i64 time_us, i32 flags);
 mg_mframe *mg_mcodec_next_frame(mg_mcodec *c, i64 info[3]);
 u8 *mg_mcodec_next_pcm(mg_mcodec *c, i64 info[3], size_t *bytes);
@@ -110,6 +133,8 @@ int mg_mcodec_frame_show(mg_mframe *f, i32 texture_id);
 bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 height, i32 stride);
 void mg_mcodec_free_frame(mg_mframe *f);
 void mg_mcodec_flush(mg_mcodec *c);
+/* Whether the codec has failed for good (its AAC decoder could not be made again at a flush): MediaCodec's error state. */
+bool mg_mcodec_failed(mg_mcodec *c);
 void mg_mcodec_destroy(mg_mcodec *c);
 /* width << 16 | height: as configured, then the latest picture's. */
 i32 mg_mcodec_size(mg_mcodec *c);
@@ -173,6 +198,12 @@ i64 mg_jcamera_time(mg_jcamera *c);
 size_t mg_jcamera_frame_bytes(i32 width, i32 height, int format);
 i32 mg_jcamera_copy(mg_jcamera *c, u8 *dst, size_t size, int format);
 bool mg_jcamera_render(mg_jcamera *c, void *bgra, i32 width, i32 height, i32 stride, int rotation, bool mirror);
+/* The same from any NV21 picture of w x h. */
+bool mg_jcamera_render_nv21(const u8 *nv21, i32 w, i32 h, void *bgra, i32 width, i32 height, i32 stride, int rotation, bool mirror);
+/* The picture held copied for a view, and drawn from there on another thread while the camera's goes on (its size, 0: none). */
+bool mg_jcamera_hold_view(mg_jcamera *c);
+bool mg_jcamera_render_view(mg_jcamera *c, void *bgra, i32 width, i32 height, i32 stride, int rotation, bool mirror);
+i32 mg_jcamera_view_size(mg_jcamera *c);
 /* Since it was last started: the pictures kept, and those dropped for coming sooner than the rate it was started at. */
 void mg_jcamera_counts(mg_jcamera *c, i64 *kept, i64 *dropped);
 bool mg_jcamera_focus(mg_jcamera *c, int mode);

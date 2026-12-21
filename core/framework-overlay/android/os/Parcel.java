@@ -20,8 +20,14 @@
 // And the bytes marshall gives carry the table of objects with them, and unmarshall gives a parcel its table back (see
 // marshall): Facebook keeps an activity's Parcelables as their marshalled bytes, and Messenger, restoring one in a parcel of
 // its own, read null for every object in it and ended.
+// And those bytes carry their objects written out as well (megler.Flat.objects), which a parcel unmarshalled in another
+// process, or in the app run again, makes them from: VK keeps its account's UserId as such bytes in a file, read null for it
+// once started again, and ended (SessionManagementInitTaskLogic).
 // And a parcel's bytes and its table can be taken apart and put together again (meglerBytes, meglerObjects, meglerRestore):
 // megler.Flat writes a Parcelable for another app's process so, its table's objects each written out in turn.
+// And a Serializable of the app's classes is read as the reader's class where another class scope reads it (adaptSerializable).
+// And a Bundle written into a parcel has its descriptors duplicated, the copy owning them, as a transaction delivers them
+// (withOwnDescriptors): the writer may close its own once the call is made.
 // Everything else is the original's, unchanged.
 package android.os;
 
@@ -65,12 +71,21 @@ public final class Parcel {
      * keeps an activity's Parcelables as their marshalled bytes (com.facebook.base.activity.parcel.OpaqueParcelable,
      * restored by unmarshall and its creator), and Messenger, opening a conversation, read null for the list a photo
      * editor's layers had been written as, "Failed to restore", and ended ("Required value was null", in its composer's
-     * camera configuration, 0.1.0.673). Bytes kept past the process (a file) find no table; their objects read as nulls,
-     * as before. The tables kept hold what they name (a bundle, a bitmap written into the parcel) for as long as they are
-     * kept: 2048 of them, the last used, which an activity's state saved and restored is well within, so that an app that
-     * marshalls all the time keeps no more than that alive on a phone allowed 390 MB.
+     * camera configuration, 0.1.0.673). The tables kept hold what they name (a bundle, a bitmap written into the parcel) for
+     * as long as they are kept: 2048 of them, the last used, which an activity's state saved and restored is well within, so
+     * that an app that marshalls all the time keeps no more than that alive on a phone allowed 390 MB.
+     *
+     * Bytes kept past the process (a file) find no table there, so the objects go with them as well, written out
+     * (megler.Flat.objects: a Parcelable as its class's name and what its writeToParcel writes, lists, maps, bundles,
+     * strings, Serializables), between the data and a trailer of 24 bytes: a mark, this run's number, the table's number,
+     * the objects' count, the length of what they were written as, a mark. Unmarshalled where the run is this one and its
+     * table still kept, the objects are the same ones; anywhere else they are made again from what was written (by the
+     * classes of the app that unmarshalls), and one that could not be written (a Binder, a descriptor) is null. VK keeps its
+     * account's UserId so, in a file, and read null for it once started again. Bytes of the trailer of 16 (marshalled
+     * before) still give the table they name, when it is kept.
      */
-    private static final int MARSHALL_MARK = 0x8C0FFEE2, MARSHALL_END = 0x726C676D, MARSHALLED_KEPT = 2048;
+    private static final int MARSHALL_MARK = 0x8C0FFEE2, MARSHALL_FLAT = 0x8C0FFEE3, MARSHALL_END = 0x726C676D, MARSHALLED_KEPT = 2048;
+    private static final int MARSHALL_RUN = new java.util.Random().nextInt();
     private static final java.util.LinkedHashMap<Integer, Object[]> MARSHALLED = new java.util.LinkedHashMap<Integer, Object[]>(64, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<Integer, Object[]> e) { return size() > MARSHALLED_KEPT; }
     };
@@ -79,16 +94,22 @@ public final class Parcel {
     private static void putWord(byte[] b, int at, int v) { b[at] = (byte) v; b[at + 1] = (byte) (v >> 8); b[at + 2] = (byte) (v >> 16); b[at + 3] = (byte) (v >> 24); }
     public byte[] marshall() {
         if (mObjects.isEmpty()) return java.util.Arrays.copyOf(mBuf, mSize);
+        Object[] objects = mObjects.toArray();
         int key;
         synchronized (MARSHALLED) {
             key = ++sMarshalls;
-            MARSHALLED.put(key, mObjects.toArray());
+            MARSHALLED.put(key, objects);
         }
-        byte[] out = java.util.Arrays.copyOf(mBuf, mSize + 16);
-        putWord(out, mSize, MARSHALL_MARK);
-        putWord(out, mSize + 4, key);
-        putWord(out, mSize + 8, mObjects.size());
-        putWord(out, mSize + 12, MARSHALL_END);
+        byte[] flat = megler.Flat.objects(objects);
+        int at = mSize + flat.length;
+        byte[] out = java.util.Arrays.copyOf(mBuf, at + 24);
+        System.arraycopy(flat, 0, out, mSize, flat.length);
+        putWord(out, at, MARSHALL_FLAT);
+        putWord(out, at + 4, MARSHALL_RUN);
+        putWord(out, at + 8, key);
+        putWord(out, at + 12, objects.length);
+        putWord(out, at + 16, flat.length);
+        putWord(out, at + 20, MARSHALL_END);
         return out;
     }
     public void marshall(java.nio.ByteBuffer b) { b.put(marshall()); }
@@ -97,7 +118,20 @@ public final class Parcel {
     /* The table of the bytes just unmarshalled: what their trailer names, the trailer taken off; none without one. */
     private void unmarshalled() {
         mObjects.clear();
-        if (mSize < 16 || word(mBuf, mSize - 4) != MARSHALL_END || word(mBuf, mSize - 16) != MARSHALL_MARK) return;
+        if (mSize < 16 || word(mBuf, mSize - 4) != MARSHALL_END) return;
+        if (mSize >= 24 && word(mBuf, mSize - 24) == MARSHALL_FLAT) {
+            int run = word(mBuf, mSize - 20), key = word(mBuf, mSize - 16), n = word(mBuf, mSize - 12), length = word(mBuf, mSize - 8);
+            int data = mSize - 24 - length;
+            if (length >= 0 && data >= 0 && n >= 0) {
+                Object[] objects = null;
+                if (run == MARSHALL_RUN) synchronized (MARSHALLED) { objects = MARSHALLED.get(key); }
+                if (objects == null || objects.length != n) objects = megler.Flat.objects(mBuf, data, length, dalvik.system.VMStack.getClosestUserClassLoader());
+                mSize = data;
+                if (objects != null && objects.length == n) mObjects.addAll(java.util.Arrays.asList(objects));
+                return;
+            }
+        }
+        if (word(mBuf, mSize - 16) != MARSHALL_MARK) return;
         int key = word(mBuf, mSize - 12), n = word(mBuf, mSize - 8);
         mSize -= 16;
         Object[] objects;
@@ -241,7 +275,78 @@ public final class Parcel {
         if (a + 4 > mSize) return false;
         return ((mBuf[a] & 255) | (mBuf[a + 1] & 255) << 8 | (mBuf[a + 2] & 255) << 16 | (mBuf[a + 3] & 255) << 24) == OBJECT;
     }
-    public void writeBundle(Bundle b) { writeObj(b == null ? null : new Bundle(b)); }
+    public void writeBundle(Bundle b) { writeObj(b == null ? null : withOwnDescriptors(b)); }
+
+    /*
+     * The bundle as a transaction delivers it: its descriptors -- ParcelFileDescriptors in it, or in the Parcelables, arrays and
+     * lists it holds -- duplicates the copy owns, as the kernel's binder gives the receiver descriptors of its own. Here a
+     * transaction hands the bundle over in place, and its Parcelables were the sender's objects: Chromium's browser gives its
+     * renderer the Mojo channel's socket in a FileDescriptorInfo of the Bundle of setupConnection and closes its own copy once
+     * the renderer has answered (IParentProcess, called back within that same call here), and the renderer's descriptor was
+     * that one: the browser's end of the channel saw it closed, took the renderer for dead and stopped it ("crash detected",
+     * the WebView's renderer in a process of its own). A value with no descriptor in it stays itself.
+     */
+    private static Bundle withOwnDescriptors(Bundle b) {
+        Bundle copy = new Bundle(b);
+        for (String k : b.keySet()) {
+            Object v = b.get(k), d = ownDescriptors(v, 0);
+            if (d == v) continue;
+            if (d instanceof Bundle) copy.putBundle(k, (Bundle) d);
+            else if (d instanceof Parcelable) copy.putParcelable(k, (Parcelable) d);
+            else if (d instanceof Parcelable[]) copy.putParcelableArray(k, (Parcelable[]) d);
+            else if (d instanceof ArrayList) copy.putParcelableArrayList(k, (ArrayList<Parcelable>) d);
+        }
+        return copy;
+    }
+
+    /* `v` with duplicates of the descriptors in it, or `v` itself when it holds none (or cannot be made again). */
+    private static Object ownDescriptors(Object v, int depth) {
+        if (v == null || depth > 4) return v;
+        try {
+            if (v instanceof ParcelFileDescriptor) return ((ParcelFileDescriptor) v).dup();
+            if (v instanceof java.io.FileDescriptor) return ParcelFileDescriptor.dup((java.io.FileDescriptor) v);
+            if (v instanceof Bundle) {
+                Bundle b = (Bundle) v, c = withOwnDescriptors(b);
+                return c.keySet().stream().anyMatch(k -> c.get(k) != b.get(k)) ? c : v;
+            }
+            if (v instanceof Object[] && !(v instanceof String[])) {
+                Object[] a = (Object[]) v, c = null;
+                for (int i = 0; i < a.length; i++) {
+                    Object d = ownDescriptors(a[i], depth + 1);
+                    if (d != a[i]) { if (c == null) c = a.clone(); c[i] = d; }
+                }
+                return c != null ? c : v;
+            }
+            if (v instanceof ArrayList) {
+                ArrayList<?> a = (ArrayList<?>) v;
+                ArrayList<Object> c = null;
+                for (int i = 0; i < a.size(); i++) {
+                    Object d = ownDescriptors(a.get(i), depth + 1);
+                    if (d != a.get(i)) { if (c == null) c = new ArrayList<>(a); c.set(i, d); }
+                }
+                return c != null ? c : v;
+            }
+            if (v instanceof Parcelable) {
+                // Written out through its own writeToParcel; made again through its creator only when a descriptor was in it.
+                Parcel q = obtain();
+                ((Parcelable) v).writeToParcel(q, 0);
+                boolean any = false;
+                for (int i = 0; i < q.mObjects.size(); i++) {
+                    Object o = q.mObjects.get(i), d = ownDescriptors(o, depth + 1);
+                    if (d != o) { q.mObjects.set(i, d); any = true; }
+                }
+                if (!any) return v;
+                Parcelable.Creator<?> c = creator(v.getClass().getName(), v.getClass().getClassLoader());
+                if (c == null) return v;
+                q.setDataPosition(0);
+                Object made = c.createFromParcel(q);
+                return made != null ? made : v;
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("Megler", "parcel: the descriptors of a " + v.getClass().getName() + " are handed over as they are (" + t + ")");
+        }
+        return v;
+    }
     public Bundle readBundle() { return (Bundle) readObj(); }
     public Bundle readBundle(ClassLoader l) { Bundle b = readBundle(); if (b != null && l != null) b.setClassLoader(l); return b; }
     public void writePersistableBundle(PersistableBundle b) { writeObj(b); }
@@ -286,8 +391,8 @@ public final class Parcel {
     public <T extends Parcelable> List<T> readParcelableList(List<T> o, ClassLoader l) { List<T> v = (List<T>) readObj(); o.clear(); if (v != null) for (T t : v) o.add((T) adapt(t, l)); return o; }
     public List readParcelableList(List o, ClassLoader l, Class c) { return readParcelableList(o, l); }
     public void writeSerializable(java.io.Serializable s) { writeObj(s); }
-    public java.io.Serializable readSerializable() { return (java.io.Serializable) readObj(); }
-    public Object readSerializable(ClassLoader l, Class c) { return readObj(); }
+    public java.io.Serializable readSerializable() { return (java.io.Serializable) adaptSerializable(readObj(), dalvik.system.VMStack.getClosestUserClassLoader()); }
+    public Object readSerializable(ClassLoader l, Class c) { return adaptSerializable(readObj(), l != null ? l : dalvik.system.VMStack.getClosestUserClassLoader()); }
     public void writeValue(Object v) { writeObj(v); } public void writeValue(int type, Object v) { writeObj(v); }
     public Object readValue(ClassLoader l) { Object v = readObj(); return v instanceof Parcelable[] ? adaptArray((Object[]) v, l) : adapt(v, l); }
     public void writeMap(Map v) { writeObj(v == null ? null : new java.util.HashMap(v)); }
@@ -474,12 +579,45 @@ public final class Parcel {
     }
     /** The object as the class loader's class of its name makes it, when that is another class than its own. */
     private static Object adapt(Object o, ClassLoader l) {
-        if (!(o instanceof Parcelable) || l == null) return o;
+        if (!(o instanceof Parcelable)) return adaptSerializable(o, l);
+        if (l == null) return o;
         Class<?> have = o.getClass();
         ClassLoader own = have.getClassLoader();
         if (own == null || own == l) return o;
         Parcelable.Creator<?> c = creator(have.getName(), l);
         return c == null ? o : adapt(o, c);
+    }
+    /*
+     * A Serializable of the app's own classes read where another class scope reads it (one of the app's other processes, a
+     * service it hosts): serialized and read back with the reader's classes, as Android's readSerializable does between two
+     * processes; as itself where the reader has the same class. QQ Lite's ToServiceMsg reads its MsfCommand (an enum) so in
+     * its service's process, and got the main process's: "MsfCommand cannot be cast to MsfCommand" at every message (report
+     * #103). Objects of the platform's classes are shared by every scope and come back as themselves.
+     */
+    private static Object adaptSerializable(Object o, final ClassLoader l) {
+        if (!(o instanceof java.io.Serializable) || l == null) return o;
+        Class<?> have = o.getClass();
+        ClassLoader own = have.getClassLoader();
+        if (own == null || own == l) return o;
+        try {
+            if (Class.forName(have.getName(), false, l) == have) return o;
+        } catch (Throwable t) {
+            return o;
+        }
+        try {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(bytes)) { out.writeObject(o); }
+            try (java.io.ObjectInputStream in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray())) {
+                @Override protected Class<?> resolveClass(java.io.ObjectStreamClass d) throws java.io.IOException, ClassNotFoundException {
+                    try { return Class.forName(d.getName(), false, l); } catch (ClassNotFoundException e) { return super.resolveClass(d); }
+                }
+            }) {
+                return in.readObject();
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("Megler", "parcel: a " + have.getName() + " could not be read as the reader's class (" + t + "): as it is");
+            return o;
+        }
     }
     private static Parcelable.Creator<?> creator(String name, ClassLoader l) {
         try {

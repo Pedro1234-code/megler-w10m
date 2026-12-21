@@ -55,6 +55,10 @@ int pthread_cond_broadcast(pthread_cond_t *);
 int pthread_key_create(pthread_key_t *, void (*)(void *));
 void *pthread_getspecific(pthread_key_t);
 int pthread_setspecific(pthread_key_t, const void *);
+int pthread_key_delete(pthread_key_t);
+char *initstate(unsigned, char *, size_t);
+char *setstate(char *);
+long random(void);
 int pthread_once(pthread_once_t *, void (*)(void));
 int gettid(void);
 int open(const char *, int, ...);
@@ -90,6 +94,34 @@ int *t_counter_ptr(void) { return &g_counter; }
 const char *t_name(int i) { return g_names[i]; }
 int t_ctor_ran(void) { return g_ctor_ran; }
 const char *t_hello(void) { return "hello from guest"; }
+
+/*
+ * r9 across calls into the system: AAPCS has a function keep it for its caller, and Android code keeps values there. On
+ * iOS every function may change it, so the layer saves it around each call into the host (docs/IOS-ABI.md): a
+ * value is put in r9, malloc and free are called through the PLT, and r9 must hold the value after. 1 when it does.
+ * 32-bit ARM's alone (r9 is no such register on the other ABIs this library is built for: core/tests/mg_tests.c asks it
+ * there only).
+ */
+#if defined(__arm__)
+__attribute__((naked)) int t_r9_kept(void)
+{
+    __asm__ volatile(
+        "push {r4, r5, r9, lr}\n"
+        "movw r9, #0x5a5a\n"
+        "movt r9, #0xa5c3\n"
+        "movs r0, #64\n"
+        "bl malloc\n"
+        "mov r4, r0\n"
+        "bl free\n"
+        "movw r1, #0x5a5a\n"
+        "movt r1, #0xa5c3\n"
+        "movs r0, #0\n"
+        "cmp r9, r1\n"
+        "it eq\n"
+        "moveq r0, #1\n"
+        "pop {r4, r5, r9, pc}\n");
+}
+#endif
 
 /* --------------------------------------------------------- floating point */
 
@@ -276,6 +308,87 @@ int t_threads(int threads, int n)
     }
     if (bad || g_once_runs != 1) return -100 - bad;
     return g_shared;
+}
+
+/*
+ * initstate and setstate (XMEye's libFunSDK.so imports them): an array seeded gives random()'s sequence from that seed,
+ * each call answers the array in use before, and an array taken up again goes on where it was left. 0 when so; otherwise
+ * which step found it otherwise.
+ */
+int t_initstate(void)
+{
+    static char a[64], b[64];
+    long x1, x2;
+    char *was;
+    if (initstate(5, a, 4) != 0) return 1;
+    if (!initstate(5, a, sizeof(a))) return 2;
+    x1 = random();
+    x2 = random();
+    initstate(5, a, sizeof(a));
+    if (random() != x1) return 3;
+    was = initstate(5, b, sizeof(b));
+    if (was != a || random() != x1) return 4;
+    if (setstate(a) != b || random() != x2) return 5;
+    return 0;
+}
+
+/*
+ * fdsan as Android 10's libc.so has it, found by dlsym as QQ Music's libfd_scan_setter.so finds it: the error level set and
+ * told back, a descriptor's owner tag taken only from the tag expected, the tag's parts, and a close with the tag. 0 when
+ * so; otherwise which step found it otherwise.
+ */
+int t_fdsan(void)
+{
+    void *libc = dlopen("libc.so", 0);
+    int (*set_level)(int), (*get_level)(void), (*close_tagged)(int, unsigned long long);
+    unsigned long long (*make)(unsigned, unsigned long long), (*owner)(int), (*value)(unsigned long long);
+    void (*exchange)(int, unsigned long long, unsigned long long);
+    const char *(*type)(unsigned long long);
+    unsigned long long tag;
+    int was, p[2];
+    if (!libc) return 1;
+    set_level = (int (*)(int))dlsym(libc, "android_fdsan_set_error_level");
+    get_level = (int (*)(void))dlsym(libc, "android_fdsan_get_error_level");
+    close_tagged = (int (*)(int, unsigned long long))dlsym(libc, "android_fdsan_close_with_tag");
+    make = (unsigned long long (*)(unsigned, unsigned long long))dlsym(libc, "android_fdsan_create_owner_tag");
+    owner = (unsigned long long (*)(int))dlsym(libc, "android_fdsan_get_owner_tag");
+    value = (unsigned long long (*)(unsigned long long))dlsym(libc, "android_fdsan_get_tag_value");
+    exchange = (void (*)(int, unsigned long long, unsigned long long))dlsym(libc, "android_fdsan_exchange_owner_tag");
+    type = (const char *(*)(unsigned long long))dlsym(libc, "android_fdsan_get_tag_type");
+    if (!set_level || !get_level || !close_tagged || !make || !owner || !value || !exchange || !type) return 2;
+    was = set_level(0);
+    if (get_level() != 0 || set_level(was) != 0 || get_level() != was) return 3;
+    tag = make(3, 0x1234);
+    if (tag != ((3ull << 56) | 0x1234) || value(tag) != 0x1234 || type(tag)[0] != 'u') return 4;
+    if (pipe(p) != 0) return 5;
+    if (owner(p[0]) != 0) return 6;
+    exchange(p[0], 0, tag);
+    exchange(p[0], 99, 7);
+    if (owner(p[0]) != tag) return 7;
+    if (close_tagged(p[0], tag) != 0 || owner(p[0]) != 0) return 8;
+    close(p[1]);
+    return 0;
+}
+
+/*
+ * A key as bionic makes it: its top bit set, and a value without it -- 0, the index alone -- no key, which
+ * pthread_setspecific and pthread_key_delete refuse with EINVAL (22) and pthread_getspecific answers NULL to, the made
+ * key's value untouched. 0 when so; otherwise which step found it otherwise.
+ */
+int t_key_flag(void)
+{
+    pthread_key_t k;
+    int bare, v = 7, w = 9;
+    if (pthread_key_create(&k, 0) != 0) return 1;
+    if (!((unsigned)k & 0x80000000u)) return 2;
+    bare = (int)((unsigned)k & 0x7FFFFFFFu);
+    if (pthread_setspecific(k, &v) != 0) return 3;
+    if (pthread_setspecific(bare, &w) != 22 || pthread_setspecific(0, &w) != 22) return 4;
+    if (pthread_getspecific(bare) != 0 || pthread_getspecific(0) != 0) return 5;
+    if (pthread_getspecific(k) != &v) return 6;
+    if (pthread_key_delete(bare) != 22) return 7;
+    if (pthread_key_delete(k) != 0) return 8;
+    return 0;
 }
 
 /*
@@ -561,6 +674,124 @@ int t_pause(void)
     if (r) return r;
     if (g_pause_said != -1 || g_pause_errno != 4 /* EINTR */) return 5;
     return g_pause_handled == 1 ? 0 : 6;
+}
+
+/*
+ * tkill and tgkill by a thread's id, as Mono stops a thread for its collector (Unity's libmono.so: tkill(tid, SIGPWR)): the
+ * handler runs on that thread, not on the caller's. 0, or: 1 nothing was set up, 2 the thread did not start, 3 tkill's
+ * handler ran on the wrong thread or not at all, 4 tgkill's, 5 tkill by its system call's number, 6 an id no thread has
+ * was not ESRCH.
+ */
+int tkill(int, int);
+int tgkill(int, int, int);
+int getpid(void);
+long syscall(long, ...);
+static volatile int g_tk_tid, g_tk_quit, g_tk_handled_on, g_tk_count;
+static void on_tk(int sig, void *info, void *context)
+{
+    (void)sig; (void)info; (void)context;
+    g_tk_handled_on = gettid();
+    g_tk_count++;
+}
+static void *tk_thread(void *arg)
+{
+    g_tk_tid = gettid();
+    while (!g_tk_quit) usleep(1000);
+    return arg;
+}
+static int tk_wait(int count)
+{
+    long until = now_ms() + 3000;
+    while (g_tk_count < count && now_ms() < until) usleep(1000);
+    return g_tk_count == count && g_tk_handled_on == g_tk_tid;
+}
+int t_tkill(void)
+{
+#if defined(__arm__) || defined(__i386__)
+    enum { NR_tkill = 238 };
+#elif defined(__x86_64__)
+    enum { NR_tkill = 200 };
+#else
+    enum { NR_tkill = 130 };
+#endif
+    t_sigaction on = T_SIGACTION(on_tk, 0, 4 | 0x10000000), was;
+    pthread_t t;
+    long until;
+    int r = 0;
+    g_tk_tid = g_tk_quit = g_tk_handled_on = g_tk_count = 0;
+    if (sigaction(SIG_GO, &on, &was) || pthread_create(&t, 0, tk_thread, 0)) return 1;
+    for (until = now_ms() + 3000; !g_tk_tid && now_ms() < until;) usleep(1000);
+    if (!g_tk_tid) return 2;
+    if (tkill(g_tk_tid, SIG_GO) || !tk_wait(1)) r = 3;
+    else if (tgkill(getpid(), g_tk_tid, SIG_GO) || !tk_wait(2)) r = 4;
+    else if (syscall(NR_tkill, g_tk_tid, SIG_GO) || !tk_wait(3)) r = 5;
+    g_tk_quit = 1;
+    pthread_join(t, 0);
+    sigaction(SIG_GO, &was, 0);
+    if (!r && (tkill(g_tk_tid == 32700 ? 32701 : 32700, 0) != -1 || *__errno() != 3)) r = 6;
+    return r;
+}
+
+/*
+ * A wait on a condition ends when the condition is signalled or broadcast, as bionic's does, not before: two threads wait
+ * on one condition once each, with no predicate around the wait (as TikTok Lite's libavmdlv2.so waits for its download
+ * task's run to end before it releases what the task uses), and the second is sent a signal whose handler runs on it.
+ * Neither wait ends for that -- Megler woke every waiter of the condition's word for the signal, and the signalled one's
+ * wait ended after its handler (0.1.0.942) -- and both end at the broadcast. 0, or: 1 nothing was set up, 2 the two did
+ * not reach their waits, 3 the handler did not run on the signalled thread, 10 + the waits that ended before the broadcast
+ * (bit 0 the other one's, bit 1 the signalled one's), 4 a wait that did not end at the broadcast (the threads are left).
+ */
+static pthread_mutex_t g_cw_lock;
+static pthread_cond_t g_cw_cond;
+static volatile int g_cw_waiting, g_cw_ended[2], g_cw_tid[2], g_cw_handled, g_cw_handled_on;
+static void on_cw(int sig, void *info, void *context)
+{
+    (void)sig; (void)info; (void)context;
+    g_cw_handled_on = gettid();
+    g_cw_handled++;
+}
+static void *cw_waiter(void *arg)
+{
+    int i = (int)(long)arg;
+    g_cw_tid[i] = gettid();
+    pthread_mutex_lock(&g_cw_lock);
+    g_cw_waiting++;
+    pthread_cond_wait(&g_cw_cond, &g_cw_lock);
+    g_cw_ended[i] = 1;
+    pthread_mutex_unlock(&g_cw_lock);
+    return arg;
+}
+int t_cond_waits_kept(void)
+{
+    t_sigaction on = T_SIGACTION(on_cw, 0, 4 | 0x10000000), was;
+    pthread_t t[2];
+    long until;
+    int r = 0, early;
+    g_cw_waiting = g_cw_handled = g_cw_handled_on = 0;
+    g_cw_ended[0] = g_cw_ended[1] = g_cw_tid[0] = g_cw_tid[1] = 0;
+    if (sigaction(SIG_GO, &on, &was)) return 1;
+    if (pthread_create(&t[0], 0, cw_waiter, (void *)0) || pthread_create(&t[1], 0, cw_waiter, (void *)1)) return 1;
+    for (until = now_ms() + 3000; g_cw_waiting < 2 && now_ms() < until;) usleep(1000);
+    if (g_cw_waiting < 2) return 2;
+    /* (Each let the lock go only in its wait: taken here, both are in it, or a moment from it.) */
+    pthread_mutex_lock(&g_cw_lock);
+    pthread_mutex_unlock(&g_cw_lock);
+    usleep(20000);
+    if (pthread_kill(t[1], SIG_GO)) return 1;
+    for (until = now_ms() + 2000; !g_cw_handled && now_ms() < until;) usleep(1000);
+    if (g_cw_handled != 1 || g_cw_handled_on != g_cw_tid[1]) r = 3;
+    usleep(100000);
+    early = (g_cw_ended[0] ? 1 : 0) | (g_cw_ended[1] ? 2 : 0);
+    if (!r && early) r = 10 + early;
+    pthread_mutex_lock(&g_cw_lock);
+    pthread_cond_broadcast(&g_cw_cond);
+    pthread_mutex_unlock(&g_cw_lock);
+    for (until = now_ms() + 3000; !(g_cw_ended[0] && g_cw_ended[1]) && now_ms() < until;) usleep(1000);
+    if (!(g_cw_ended[0] && g_cw_ended[1])) return r ? r : 4;
+    pthread_join(t[0], 0);
+    pthread_join(t[1], 0);
+    sigaction(SIG_GO, &was, 0);
+    return r;
 }
 
 int t_files(const char *dir)
@@ -1384,6 +1615,29 @@ int t_mmap_hint(void)
     munmap(r, 4096);
     munmap(q, 2 << 20);
     return 3;
+}
+
+/*
+ * A caller refusing the places it is given, as PartitionAlloc's pool for its pointers' reference counts refuses a super page
+ * it has banned and asks again (ReserveMemoryFromPool): 2 MB, at an address that is taken, each answer given back untouched.
+ * Each answer is a place it has not refused yet while there is one -- not the same place every time, on which PartitionAlloc
+ * ended in an out-of-memory crash with room elsewhere (Subway Surfers' ad WebView, 0.1.0.887). 5, or the negated step that failed.
+ */
+int t_mmap_refused(void)
+{
+    unsigned char *big = mmap(0, 6 << 20, 0, 0x22, -1, 0), *taken, *got[5];
+    int i, j;
+    if (big == (unsigned char *)-1) return -1;
+    taken = (unsigned char *)(((unsigned long)big + (2 << 20) - 1) & ~((2ul << 20) - 1));
+    for (i = 0; i < 5; i++) {
+        got[i] = mmap(taken, 2 << 20, 0, 0x22, -1, 0);
+        if (got[i] == (unsigned char *)-1 || got[i] == taken) return -(i + 2);
+        for (j = 0; j < i; j++)
+            if (got[j] == got[i]) return -(10 + i);
+        munmap(got[i], 2 << 20);
+    }
+    munmap(big, 6 << 20);
+    return 5;
 }
 
 /*
@@ -4932,6 +5186,40 @@ __asm__(".text\n"
         "  bx lr\n"
         ".size t_swp_never, .-t_swp_never\n");
 #endif
+
+/*
+ * OpenSSL's probe of what the processor has (OPENSSL_cpuid_setup; bionic/mg_libc_misc.c, mg_signal_illegal): a SIGILL
+ * handler of the plain kind that longjmps back, and an undefined instruction run under setjmp -- twice at the same place,
+ * as two probes of one library are. Each time the handler is given signal 4 and the setjmp returns its value; the code
+ * after the instruction is never reached. 2 for both.
+ */
+int t_refused(void);
+static jmp_buf probe_env;
+static volatile int probe_sig;
+static void probe_handler(int sig, void *info, void *context)
+{
+    (void)info;
+    (void)context;
+    probe_sig = sig;
+    longjmp(probe_env, 7);
+}
+int t_sigill_probe(void)
+{
+    t_sigaction act = T_SIGACTION(probe_handler, 0, 0), old;
+    volatile int got = 0, past = 0, k;
+    if (sigaction(4, &act, &old)) return -1;
+    for (k = 0; k < 2; k++) {
+        probe_sig = 0;
+        if (setjmp(probe_env) == 0) {
+            t_refused();
+            past++;
+        } else if (probe_sig == 4) {
+            got++;
+        }
+    }
+    sigaction(4, &old, 0);
+    return past ? -2 : got;
+}
 #endif
 
 /* The CPUs' folders as /sys/devices/system/cpu lists them, made up as their files are: a cpu<N> folder for every
@@ -5344,4 +5632,284 @@ int t_jni_calls(void **env, int times)
     int (*get_version)(void **) = (int (*)(void **))((void **)*env)[4], sum = 0, i;
     for (i = 0; i < times; i++) sum += get_version(env) == 0x10006;
     return sum;
+}
+
+/*
+ * dirfd, as Rust's std reads a directory's entries (fs::read_dir, then DirEntry::metadata: fstatat(dirfd(dir), name,
+ * AT_SYMLINK_NOFOLLOW)): a file of five bytes written in `dir`, found by readdir, and stat'ed by name through the
+ * listing's descriptor, which stays the same at a second call; fdopendir's descriptor is its dirfd. AnkiDroid's media sync
+ * failed with EOPNOTSUPP there (compatibility report #128). 3, or the negated step that failed.
+ */
+int dirfd(void *);
+void *fdopendir(int);
+int t_dirfd(const char *dir)
+{
+    char path[256];
+    unsigned st[40];
+    void *d;
+    t_dirent *e;
+    int fd, found = 0, r = 3;
+    snprintf(path, sizeof(path), "%s/t_dirfd.txt", dir);
+    fd = open(path, 0101 | 01000, 0600);                /* O_WRONLY | O_CREAT | O_TRUNC */
+    if (fd < 0) return -1;
+    if (write(fd, "hello", 5) != 5) r = -2;
+    close(fd);
+    d = opendir(dir);
+    if (!d) r = -3;
+    while (r > 0 && (e = readdir(d)) != 0)
+        if (!strcmp(e->name, "t_dirfd.txt")) found = 1;
+    if (r > 0 && !found) r = -4;
+    if (r > 0 && ((fd = dirfd(d)) < 0 || dirfd(d) != fd)) r = -5;
+    memset(st, 0, sizeof(st));
+    if (r > 0 && (fstatat(fd, "t_dirfd.txt", st, 0x100) != 0 || st[ST_SIZE] != 5 || (st[ST_MODE] & 0170000) != 0100000)) r = -6;
+    if (d) closedir(d);
+    if (r > 0) {
+        fd = open(dir, 0);                              /* O_RDONLY: a directory opens so on Linux */
+        d = fd >= 0 ? fdopendir(fd) : 0;
+        if (!d) r = -7;
+        else {
+            if (dirfd(d) != fd) r = -8;
+            closedir(d);
+        }
+    }
+    unlink(path);
+    return r;
+}
+
+/* /proc as a folder, listed: the process's own by getpid's number, and self. 1 when both are there. */
+int t_proc_dir(void)
+{
+    char own[16];
+    void *d = opendir("/proc");
+    t_dirent *e;
+    int pid = 0, self = 0;
+    if (!d) return -1;
+    snprintf(own, sizeof(own), "%d", getpid());
+    while ((e = readdir(d)) != 0) {
+        if (!strcmp(e->name, own)) pid = 1;
+        if (!strcmp(e->name, "self")) self = 1;
+    }
+    closedir(d);
+    return pid && self;
+}
+
+/*
+ * Threads' stacks as each thread finds its own (bionic/mg_pthread.c: on 32-bit ARM a stack of the threads' stacks' region,
+ * region_main): `n` threads of `want` bytes of stack (0: the default), each reading its stack with pthread_getattr_np, as
+ * ART and a collector read it, and finding its own locals in it and at least `expect` bytes (what it asked for, or the
+ * cap on a native thread's stack, mg_pthread.c); `seen` (the host's, may be 0)
+ * told the bounds and a local's address on the thread, for its own look; and, `deep_kb` not 0, that many frames of a
+ * kilobyte each written on the way down. The stacks' bases and sizes into los and sizes (may be 0). How many threads did
+ * not find all of it so; a negative number where one could not be started. Each thread waits for all of them to have
+ * looked before it ends, so that all their stacks are there at once.
+ */
+int pthread_getattr_np(pthread_t, pthread_attr_t *);
+int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);
+int pthread_attr_init(pthread_attr_t *);
+int pthread_attr_destroy(pthread_attr_t *);
+int pthread_attr_setstacksize(pthread_attr_t *, size_t);
+int pthread_attr_setdetachstate(pthread_attr_t *, int);
+void pthread_exit(void *) __attribute__((noreturn));
+typedef int (*t_stack_seen_fn)(void *lo, size_t size, void *sp);
+
+typedef struct t_stack_job {
+    size_t want, expect;
+    int deep_kb, ok, depth, n;
+    t_stack_seen_fn seen;
+    void *lo;
+    size_t size;
+} t_stack_job;
+
+/* How many of t_stack_threads's threads have looked: each waits for all of them (two seconds at most), all alive at once. */
+static volatile int g_stack_looked;
+
+__attribute__((noinline)) static int stack_down(int kb)
+{
+    volatile unsigned char frame[1024];
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    frame[0] = (unsigned char)kb;
+    frame[sizeof(frame) - 1] = (unsigned char)kb;
+    return kb > 1 ? stack_down(kb - 1) + (frame[0] == frame[sizeof(frame) - 1]) : 1;
+}
+
+static void *stack_job_run(void *p)
+{
+    t_stack_job *j = (t_stack_job *)p;
+    pthread_attr_t a;
+    void *lo = 0;
+    size_t size = 0;
+    volatile char here = 0;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+    }
+    j->lo = lo;
+    j->size = size;
+    j->ok = lo && (char *)&here > (char *)lo && (char *)&here < (char *)lo + size && size >= j->expect && (!j->seen || j->seen(lo, size, (void *)&here));
+    if (j->deep_kb) j->depth = stack_down(j->deep_kb);
+    __sync_fetch_and_add(&g_stack_looked, 1);
+    {
+        long until;
+        for (until = now_ms() + 2000; g_stack_looked < j->n && now_ms() < until;) usleep(1000);
+    }
+    return 0;
+}
+
+int t_stack_threads(int n, size_t want, size_t expect, int deep_kb, t_stack_seen_fn seen, void **los, size_t *sizes)
+{
+    pthread_t t[64];
+    t_stack_job *j;
+    pthread_attr_t a;
+    int i, bad = 0;
+    if (n > 64) n = 64;
+    j = (t_stack_job *)calloc((size_t)n, sizeof(*j));
+    if (!j) return -100;
+    g_stack_looked = 0;
+    for (i = 0; i < n; i++) {
+        j[i].n = n;
+        j[i].want = want;
+        j[i].expect = expect;
+        j[i].deep_kb = deep_kb;
+        j[i].seen = seen;
+        pthread_attr_init(&a);
+        if (want) pthread_attr_setstacksize(&a, want);
+        if (pthread_create(&t[i], &a, stack_job_run, &j[i]) != 0) {
+            pthread_attr_destroy(&a);
+            while (i-- > 0) pthread_join(t[i], 0);
+            free(j);
+            return -1;
+        }
+        pthread_attr_destroy(&a);
+    }
+    for (i = 0; i < n; i++) {
+        pthread_join(t[i], 0);
+        if (!j[i].ok || (deep_kb && j[i].depth != deep_kb)) bad++;
+        if (los) los[i] = j[i].lo;
+        if (sizes) sizes[i] = j[i].size;
+    }
+    free(j);
+    return bad;
+}
+
+/* pthread_exit from 200 frames down: the thread's value is what it gave pthread_exit (42), its frames left as they were. */
+__attribute__((noinline)) static int exit_down(int n)
+{
+    volatile unsigned char frame[512];
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    frame[0] = 1;
+    if (!n) pthread_exit((void *)42L);
+    return exit_down(n - 1) + frame[0];
+}
+
+static void *exit_down_run(void *p) { (void)p; return (void *)(long)exit_down(200); }
+
+int t_stack_exit(void)
+{
+    pthread_t t;
+    void *r = 0;
+    if (pthread_create(&t, 0, exit_down_run, 0) != 0) return -1;
+    pthread_join(t, &r);
+    return (int)(long)r;
+}
+
+/*
+ * `rounds` rounds of 16 threads started and joined, their stacks of 640 KB to 1 MB by turns, and `detached` threads that
+ * nobody joins, each ending as it starts: how many of all of them ran (rounds * 16 + detached when all did; the detached
+ * waited for up to five seconds).
+ */
+static volatile int g_stack_ran;
+
+static void *stack_ran(void *p)
+{
+    volatile unsigned char frame[256];
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    frame[0] = (unsigned char)(long)p;
+    __sync_fetch_and_add(&g_stack_ran, 1);
+    return 0;
+}
+
+int t_stack_churn(int rounds, int detached)
+{
+    pthread_t t[16];
+    pthread_attr_t a;
+    int r, i, started = 0;
+    long until;
+    g_stack_ran = 0;
+    for (r = 0; r < rounds; r++) {
+        int n = 0;
+        for (i = 0; i < 16; i++) {
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, (size_t)(640 + 64 * ((r + i) % 7)) * 1024);
+            if (pthread_create(&t[n], &a, stack_ran, (void *)(long)i) == 0) n++;
+            pthread_attr_destroy(&a);
+        }
+        for (i = 0; i < n; i++) pthread_join(t[i], 0);
+        started += n;
+    }
+    for (i = 0; i < detached; i++) {
+        pthread_t d;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, 1);
+        if (pthread_create(&d, &a, stack_ran, (void *)(long)i) == 0) started++;
+        pthread_attr_destroy(&a);
+    }
+    for (until = now_ms() + 5000; g_stack_ran < started && now_ms() < until;) usleep(1000);
+    return g_stack_ran;
+}
+
+/*
+ * A stack that a thread has used, as the next thread of its size finds it: the first writes 300 KB of its stack with a mark
+ * and ends; the second, of the same size, looks at its stack from its lowest 16 KB up to 8 KB below its own frame. The words
+ * there that are not 0, and the two stacks' bases into lo (two). (A thread's stack of the threads' stacks' region is the
+ * same stack again, decommitted in between: none. A C library's cache of stacks may give one back as it was.)
+ */
+static void *stack_dirty(void *p)
+{
+    volatile unsigned char frame[300 * 1024];
+    pthread_attr_t a;
+    void *lo = 0;
+    size_t size = 0, i;
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    for (i = 0; i < sizeof(frame); i++) frame[i] = 0xA5;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+    }
+    *(void **)p = lo;
+    return 0;
+}
+
+static void *stack_clean(void *p)
+{
+    pthread_attr_t a;
+    void *lo = 0;
+    size_t size = 0;
+    volatile char here = 0;
+    long dirty = 0;
+    const unsigned *w, *end;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+    }
+    ((void **)p)[0] = lo;
+    if (!lo) return (void *)-1L;
+    end = (const unsigned *)(((unsigned long)&here - 8192) & ~3ul);
+    for (w = (const unsigned *)((char *)lo + 16384); w < end; w++) dirty += *w != 0;
+    return (void *)dirty;
+}
+
+long t_stack_reused(size_t want, void **lo)
+{
+    pthread_attr_t a;
+    pthread_t t;
+    void *r = 0;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, want);
+    if (pthread_create(&t, &a, stack_dirty, &lo[0]) != 0) return -1;
+    pthread_join(t, 0);
+    usleep(200000);                                   /* (the first's stack given back after its join returned) */
+    if (pthread_create(&t, &a, stack_clean, &lo[1]) != 0) return -2;
+    pthread_join(t, &r);
+    pthread_attr_destroy(&a);
+    return (long)r;
 }

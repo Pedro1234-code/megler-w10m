@@ -249,8 +249,9 @@ static void test_bound(void)
         else say("  not bound: %s.%s%s", d->cls, d->name, d->sig);
     }
     for (d = mg_java_gles_natives(); d->cls; d++) generated++;
+    /* (The GLES classes' alone: EGL14's natives are in that table too, mg_java_gl.c's "EGL14".) */
     for (d = mg_java_gl_natives(); d->cls; d++)
-        if (!strncmp(d->cls, "android/opengl/", 15)) by_hand++;
+        if (!strncmp(d->cls, "android/opengl/GLES", 19)) by_hand++;
     say("  %d declared by the framework's GLES10 to GLES32, %d bound: %d generated (tools/gles-natives.py), %d by hand", declared, bound, generated, by_hand);
     CHECK(declared == 832);
     CHECK(bound == declared);
@@ -311,6 +312,37 @@ static void test_gles_choice(void)
     CHECK(!mg_egl_gpu_is_adreno(NULL, 0));
     gles = megler_gles();
     CHECK(gles && !strcmp(gles, "angle"));
+}
+
+/*
+ * What the D3DKMT core's bring-up journal of the start before says (mg_egl.c, mesa_journal; drivers/mesa-arm32's fd_kmt.c):
+ * a Lumia 950 XL restarted itself at Minecraft's first frames on Mesa (0.1.0.908), and the start after must draw with ANGLE
+ * rather than restart the phone again. A journal that ends with "ok:" or "closed:" ended well; one cut off at a step --
+ * and one a restart left the rest of as zeros -- never ended; one with "failed:" failed. Its last line's words are said.
+ */
+static void test_mesa_journal(void)
+{
+    static const char ok[] = "  0.001 open: the D3DKMT core\r\n  0.050 submit 1 (fence 1): SubmitCommand 0\r\n"
+                             "  0.120 ok: the GPU ran the first 10 submits (fences 1 to 10); nothing more is journaled\r\n";
+    static const char closed[] = "  0.001 open: x\r\n  2.000 closed: the device closed; the GPU done through fence 3 of 3 submitted\r\n";
+    static const char cut[] = "  0.001 open: x\r\n  0.400 self-test: passed\r\n  0.410 submit 3 (fence 3): 120 dwords at 0x1000\r\n";
+    static const char failed[] = "  0.001 open: x\r\n  3.100 failed: the self-test: 4 NOPs (type 2) did not finish in 3000 ms\r\n";
+    char zeros[sizeof(cut) + 64];
+    char last[200];
+    unsigned lines = 0;
+    say("Mesa's bring-up journal of the start before: ended, cut off (zeros after a restart), failed");
+    CHECK(mg_egl_mesa_journal_verdict(ok, sizeof(ok) - 1, last, sizeof(last), &lines) == 0);
+    CHECK(lines == 3 && !strncmp(last, "ok: the GPU ran", 15));
+    CHECK(mg_egl_mesa_journal_verdict(closed, sizeof(closed) - 1, last, sizeof(last), NULL) == 0);
+    CHECK(mg_egl_mesa_journal_verdict(cut, sizeof(cut) - 1, last, sizeof(last), &lines) == 1);
+    CHECK(lines == 3 && !strcmp(last, "submit 3 (fence 3): 120 dwords at 0x1000"));
+    memset(zeros, 0, sizeof(zeros));
+    memcpy(zeros, cut, sizeof(cut) - 1);
+    CHECK(mg_egl_mesa_journal_verdict(zeros, sizeof(zeros), last, sizeof(last), &lines) == 1);
+    CHECK(lines == 3 && !strncmp(last, "submit 3", 8));
+    CHECK(mg_egl_mesa_journal_verdict(failed, sizeof(failed) - 1, last, sizeof(last), NULL) == 2);
+    CHECK(!strncmp(last, "failed: the self-test", 21));
+    CHECK(mg_egl_mesa_journal_verdict("", 0, last, sizeof(last), &lines) == 1 && lines == 0 && !last[0]);
 }
 
 /*
@@ -381,6 +413,27 @@ static void test_version(void)
     say("  EGL %d.%d, \"%s\"", major, minor, version ? version : "(none)");
     CHECK(major == 1 && minor == 4);
     CHECK(version && !strncmp(version, "1.4", 3));
+}
+
+/*
+ * The client extensions an app is told (eglQueryString of EGL_NO_DISPLAY): ANGLE's without its own ways to a display of a
+ * renderer or device it picks (EGL_ANGLE_platform_angle_d3d and the other _platform_angle_*, _device_creation*,
+ * EGL_EXT_platform_device), so that Chromium's older GL code takes eglGetDisplay's display, as on a phone, and not ANGLE's
+ * Direct3D 11 one, which is none of the layer's (CCTV News' UC WebView core ended so).
+ */
+static void test_client_extensions(void)
+{
+    const char *(*query)(void *, int) = (const char *(*)(void *, int))mg_egl_resolve("eglQueryString");
+    const char *ext;
+    say("EGL: the client extensions an app is told");
+    CHECK(query != NULL);
+    if (!query) return;
+    ext = query(NULL, 0x3055);
+    say("  \"%s\"", ext ? ext : "(none)");
+    CHECK(ext && strstr(ext, "EGL_EXT_client_extensions") && strstr(ext, "EGL_KHR_debug"));
+    CHECK(ext && strstr(ext, "EGL_ANGLE_platform_angle") && !strstr(ext, "EGL_ANGLE_platform_angle_"));
+    CHECK(ext && !strstr(ext, "EGL_ANGLE_device_creation") && !strstr(ext, "EGL_EXT_platform_device"));
+    CHECK(ext && !strstr(ext, "  ") && ext[0] != ' ');
 }
 
 /* The core's log while a test listens: lines with "egl: " in them counted, by kind, and handed on to the sink that was there. */
@@ -817,6 +870,40 @@ static void test_device_lost(void)
     CHECK_HEX(lost[4], 1);
     CHECK_HEX(lost[5], 0);
     CHECK_HEX(lost[6], 0xC01E0200u);
+}
+
+/*
+ * ANGLE's Direct3D device removed (a GPU hang the driver gave up on): the app's Java swap of a surface is told
+ * EGL_CONTEXT_LOST, as Android's EGL after a GPU reset, where the layer's swap -- which hands frames to the shell and never
+ * calls ANGLE's eglSwapBuffers -- said they were shown (Subway Surfers' Unity on the HP Elite x3, 0.1.0.888, drew only what
+ * it had linked before the hang). With the device there again, the swap succeeds as before.
+ */
+static void test_angle_device_removed(void)
+{
+    i64 jctx, jsurf;
+    bool before, lost, again;
+    int e_lost, e_after;
+    say("OpenGL ES: ANGLE's device removed: the app's swap is told EGL_CONTEXT_LOST, as on Android after a GPU reset");
+    jctx = EGL("createContext", "(IJ)J", 2, I(2), J(0)).j;
+    jsurf = EGL("createSurface", "(II)J", 2, I(8), I(8)).j;
+    CHECK(jctx && jsurf);
+    if (!jctx || !jsurf) return;
+    CHECK(EGL("makeCurrent", "(JJ)Z", 2, J(jsurf), J(jctx)).z);
+    before = EGL("swap", "(JJIIII)Z", 6, J(jsurf), J(jctx), I(0), I(0), I(0), I(0)).z;
+    (void)EGL("error", "()I", 0);
+    mg_egl_set_device_removed(0x887A0006u);
+    lost = EGL("swap", "(JJIIII)Z", 6, J(jsurf), J(jctx), I(0), I(0), I(0), I(0)).z;
+    e_lost = EGL("error", "()I", 0).i;
+    mg_egl_set_device_removed(0);
+    again = EGL("swap", "(JJIIII)Z", 6, J(jsurf), J(jctx), I(0), I(0), I(0), I(0)).z;
+    e_after = EGL("error", "()I", 0).i;
+    EGL("makeCurrent", "(JJ)Z", 2, J(0), J(0));
+    EGL("destroySurface", "(J)V", 1, J(jsurf));
+    EGL("destroyContext", "(J)V", 1, J(jctx));
+    say("  swap %d before, %d (0x%x) with the device removed, %d (0x%x) after", (int)before, (int)lost, (unsigned)e_lost, (int)again, (unsigned)e_after);
+    CHECK(before && !lost && again);
+    CHECK_HEX((u32)e_lost, 0x300E);
+    CHECK_HEX((u32)e_after, 0);
 }
 
 /*
@@ -1858,7 +1945,13 @@ static void test_etc1_textures(void)
         memset(read, 0xEE, sizeof(read));
         read_pixels(0, 0, 8, 8, 0x1908, 0x1401, read);
         for (i = 0, bad = 0; i < 8 * 8 * 4; i++)
+#if defined(__APPLE__)
+            /* (iOS: an opaque ETC level is given as RGB 565, to keep an iPad's memory -- ndk/mg_gltex.c, etc_as_pixels --
+               each colour to its 5 or 6 bits.) */
+            if (read[i] > expect[i] + 8 || expect[i] > read[i] + 8) bad++;
+#else
             if (read[i] != expect[i]) bad++;
+#endif
         say("  OpenGL ES %d: ETC1 %s, the format %s; 8x8 of ETC1 read back with %u bytes wrong", version, ext && strstr(ext, "ETC1") ? "named" : "NOT named",
             n >= 1 && n <= (i32)MG_COUNT(formats) && formats[n - 1] == 0x8D64 ? "listed" : "NOT listed", (unsigned)bad);
         CHECK_HEX(bad, 0);
@@ -2837,10 +2930,16 @@ static void *dv_egl_create(mg_nwindow *w, void *const *configs, int count) { (vo
 static void *dv_egl_handle(void *p, int *width, int *height) { return mg_java_gl_window_handle(p, width, height); }
 
 /* As mg_java_ndk.c's swap of a window on a view: the frame to the view's layer, the surface made again where the window's size changed. */
+#if MG_MOBILE_GRAPHICS
 static bool dv_egl_swap(void *p)
 {
     mg_java_gl_window_swap(p, DV.width, DV.height);
     return true;
+#else
+static i32 dv_egl_swap(void *p)
+{
+    return mg_java_gl_window_swap(p, DV.width, DV.height, 0, NULL);
+#endif
 }
 
 static void dv_egl_destroy(void *p) { mg_java_gl_window_destroy(p); }
@@ -2998,7 +3097,11 @@ static int dava_host_run(void *window, int *out)
 }
 #endif
 
+#if MG_MOBILE_GRAPHICS
 static void dava_window(bool mesa)
+#else
+static void dava_window(bool mesa, bool timeout)
+#endif
 {
     static megler_gfx_host host;
     const megler_gfx_host *was = mg_java_gl_shell();
@@ -3013,6 +3116,9 @@ static void dava_window(bool mesa)
     host.present = dv_present;
     mg_gl_standin_reset(true, false);
     mg_gl_standin_set_mesa_sharing(mesa);
+#if !MG_MOBILE_GRAPHICS
+    if (timeout) mg_gl_standin_timeout_fence_at(2);
+#endif
     mg_java_gl_reset();
     mg_java_gl_set_shell(&host);
     mg_java_gl_start(64, 48, shown);
@@ -3053,6 +3159,15 @@ static void dava_window(bool mesa)
     CHECK_HEX((u32)out[2], 0);
     CHECK(out[3] && out[4]);
     CHECK(DV.out_of_order == 0);
+#if !MG_MOBILE_GRAPHICS
+    if (timeout) {
+        /* Wait one delivered frame 1. Wait two failed: frame 2 must never reach the shared-texture consumer. */
+        CHECK(DV.frames == 1 && last == 1);
+        CHECK(DV.nshares == 1);
+        CHECK(after.reads > before.reads);
+        goto end;
+    }
+#endif
     CHECK(DV.last_w == 32 && DV.last_h == 24);
     if (mesa) {
         /* A frame later (the last still in its pbuffer), the one swapped as the window was resized dropped with its pbuffers. */
@@ -3072,8 +3187,15 @@ end:
 static void test_dava_window(void)
 {
     say("OpenGL ES on a SurfaceView's window from native code: a render thread that makes its surface current once and swaps on and on (DAVA's, World of Tanks Blitz)");
+#if MG_MOBILE_GRAPHICS
     dava_window(true);
     dava_window(false);
+#else
+    dava_window(true, false);
+    dava_window(false, false);
+    say("  a timed-out producer fence must switch the surface to readback");
+    dava_window(true, true);
+#endif
 }
 
 /*
@@ -3827,15 +3949,18 @@ int mg_gl_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     mg_egl_set_provider(mg_gl_standin);
     test_angle_extensions();
     test_gles_choice();
+    test_mesa_journal();
     test_display_choice();
     mg_gl_standin_reset(true, false);
     mg_java_gl_reset();
     test_version();
+    test_client_extensions();
     test_context_versions();
     test_error_last_call();
     test_reset_said();
     test_out_of_memory_said();
     test_device_lost();
+    test_angle_device_removed();
     test_context_es1();
     test_complete_configs();
     test_hardware_buffers();

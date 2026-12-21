@@ -106,6 +106,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
        (AppRunner.SHELL_REFERRER); one made again in its place keeps it (AppRunner.relaunch). */
     private String mReferrer;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    /* The activity's token, as ActivityThread gives Activity.attach the record's (getActivityToken): its windows' token
+       (WindowManager.LayoutParams.token), which WindowManagerImpl.addView puts on a window of it that has none. */
+    private final android.os.IBinder mToken = new android.os.Binder();
     private ActionBar mActionBar;
     private final ArrayList<Application.ActivityLifecycleCallbacks> mLifecycleCallbacks = new ArrayList<>();
     private FragmentManager mFragments;
@@ -118,6 +121,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     /* The configuration this activity last met (megler.Screen: at its creation, and at each change it took), and what changed
        when it is made again for one (getChangingConfigurations). */
     private Configuration mCurrentConfig;
+    /* The system's configuration it last met (megler.Screen.system), without what the app put in its own resources: what
+       tells whether it is made again (megler.AppRunner.ensureConfiguration). */
+    private Configuration mSystemConfig;
     private int mChangingConfigFlags;
     /* What the activity it was made again from retained (onRetainNonConfigurationInstance), until it resumes. */
     private Object mLastNonConfig;
@@ -183,6 +189,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         getLayoutInflater().setPrivateFactory(this);
         each(c -> c.onActivityPreCreated(this, state));
         mCurrentConfig = new Configuration(megler.Screen.configuration());
+        mSystemConfig = new Configuration(megler.Screen.system());
         mCalled = false;
         mFragmentHost = FragmentManager.HOST_CREATED;
         onCreate(state);
@@ -432,13 +439,22 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     public CharSequence onCreateDescription() { return null; }
     public Object onRetainNonConfigurationInstance() { return null; }
     public Object getLastNonConfigurationInstance() { return mLastNonConfig; }
+    /*
+     * Copied under the lists' locks, as Android's collectActivityLifecycleCallbacks copies them: Play Store registers one on a
+     * thread of its own while its first activity is created, and a copy taken meanwhile held a null -- a
+     * NullPointerException from onActivityPreCreated that ended the app at its start (the BlackBerry Leap, 0.1.0.28).
+     */
     private ArrayList<Application.ActivityLifecycleCallbacks> callbacks() {
-        ArrayList<Application.ActivityLifecycleCallbacks> r = new ArrayList<>(mLifecycleCallbacks);
-        if (mApplication != null) r.addAll(mApplication.meglerLifecycleCallbacks());
+        ArrayList<Application.ActivityLifecycleCallbacks> r;
+        synchronized (mLifecycleCallbacks) { r = new ArrayList<>(mLifecycleCallbacks); }
+        if (mApplication != null) {
+            ArrayList<Application.ActivityLifecycleCallbacks> a = mApplication.meglerLifecycleCallbacks();
+            synchronized (a) { r.addAll(a); }
+        }
         return r;
     }
-    public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks c) { mLifecycleCallbacks.add(c); }
-    public void unregisterActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks c) { mLifecycleCallbacks.remove(c); }
+    public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks c) { synchronized (mLifecycleCallbacks) { mLifecycleCallbacks.add(c); } }
+    public void unregisterActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks c) { synchronized (mLifecycleCallbacks) { mLifecycleCallbacks.remove(c); } }
     public boolean isResumed() { return mResumed; }
     public final boolean isResumedMegler() { return mResumed; }
     public final boolean meglerStarted() { return mStarted; }
@@ -476,6 +492,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     public final megler.Manifest.Component meglerInfo() { return mInfo; }
     /* The configuration it last met (megler.Screen); null before it is created. */
     public final Configuration meglerCurrentConfig() { return mCurrentConfig; }
+    /* The system's configuration it last met (megler.Screen.system); null before it is created. */
+    public final Configuration meglerSystemConfig() { return mSystemConfig; }
     /*
      * The configuration changes it takes itself rather than being made again, as ActivityInfo.getRealConfigChanged: its
      * manifest's android:configChanges, and the screen's size and smallest size for an app made for Android 3.1 or before,
@@ -492,6 +510,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
      */
     public final void meglerConfigurationChanged(Configuration c, boolean report) {
         mCurrentConfig = new Configuration(c);
+        mSystemConfig = new Configuration(megler.Screen.system());
         if (!report) return;
         mCalled = false;
         onConfigurationChanged(new Configuration(c));
@@ -938,7 +957,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
             public void finishActivityFromChild(android.app.Activity p0, int p1) {}
             public android.content.pm.ActivityInfo getActivityInfo() { return null; }
             public android.app.ActivityThread getActivityThread() { return null; }
-            public android.os.IBinder getActivityToken() { return null; }
+            public android.os.IBinder getActivityToken() { return mToken; }
             public android.os.IBinder getAssistToken() { return null; }
             public android.view.autofill.AutofillManager.AutofillClient getAutofillClient() { return null; }
             public android.app.ComponentCaller getCaller() { return null; }

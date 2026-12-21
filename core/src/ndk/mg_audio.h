@@ -27,6 +27,11 @@ mg_voice *mg_voice_create(int rate, int channels, int bits, bool is_float);
 void mg_voice_destroy(mg_voice *v);
 /* The bytes are the caller's and must stay as they are until played. False when the queue is full. */
 bool mg_voice_enqueue(mg_voice *v, const void *data, u32 bytes);
+/*
+ * How many buffers may wait at once (the one being played among them): an OpenSL ES buffer queue's numBuffers, past which
+ * Android's Enqueue says SL_RESULT_BUFFER_INSUFFICIENT. 0, or more than the voice can hold: as many as it can (64).
+ */
+void mg_voice_set_queue_max(mg_voice *v, u32 max);
 void mg_voice_clear(mg_voice *v);
 void mg_voice_set_playing(mg_voice *v, bool playing);
 void mg_voice_set_gain(mg_voice *v, float gain);
@@ -39,6 +44,12 @@ void mg_voice_set_gains(mg_voice *v, float left, float right);
  */
 void mg_voice_set_stream(mg_voice *v, int stream);
 void mg_audio_stream_gain(int stream, float gain);
+/* The voice's stream, and a stream's gain now (for the log). */
+int mg_voice_stream(const mg_voice *v);
+float mg_audio_stream_gain_of(int stream);
+/* The mix, `frames` frames of stereo floats, to 16 bits through the mixer's limiter: brought down only where it goes past
+   full scale, the gain moving smoothly across the chunk from `*gain` (the last chunk's, 1 at first), which it updates. */
+void mg_audio_limit(const float *mix, i16 *out, int frames, float *gain);
 /* The rate its frames are played at from now on: SoundPool's playback rate. */
 void mg_voice_set_rate(mg_voice *v, int rate);
 void mg_voice_set_done(mg_voice *v, mg_voice_done_fn fn, void *user);
@@ -47,6 +58,12 @@ u32 mg_voice_queued(mg_voice *v);
 u32 mg_voice_played(mg_voice *v);
 /* Frames of the voice's own format played since it was created. */
 u64 mg_voice_position(mg_voice *v);
+
+/*
+ * The tests' ear: `fn` hears each chunk the mixer mixes, MG_AUDIO_CHUNK frames of stereo floats, before the output's
+ * limiter, on the mixer's thread. NULL: none. A chunk being heard as it is taken away may still reach the one before.
+ */
+void mg_audio_tap(void (*fn)(void *user, const float *mix, int frames), void *user);
 
 /* A film's sound has begun: with the flag "record-film", the half minute the mixer records starts here. */
 void mg_audio_film_begins(void);
@@ -60,8 +77,9 @@ bool mg_audio_heard_within(u32 ms);
 /*
  * PCM written into a stream, which waits while the stream's buffers are full: AAudio's written streams
  * (ndk/mg_aaudio.c), for Java's AudioTrack and the music MediaPlayer decodes. `format` 1 for 16-bit, 2 for float.
- * mg_pcm_write takes up to `frames` frames and returns how many it took; with `wait`, it waits while the stream is full,
- * playing or not, as AudioTrack's blocking write does, until all are taken or the stream is flushed or closed.
+ * mg_pcm_write takes up to `frames` frames and returns how many it took; with `wait`, it waits while the stream plays
+ * and is full, as AudioTrack's blocking write does, until all are taken or the stream is paused, stopped, flushed or
+ * closed; a stream that does not play takes what fits and returns (Android's obtainBuffer: non-blocking unless active).
  */
 typedef struct aa_stream mg_pcm;
 mg_pcm *mg_pcm_open(int rate, int channels, int format, int buffer_ms);

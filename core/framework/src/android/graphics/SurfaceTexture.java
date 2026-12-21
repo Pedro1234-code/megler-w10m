@@ -3,7 +3,9 @@ package android.graphics;
 /**
  * A stream of frames from a producer (a Surface made on it: MediaCodec's video, lockCanvas drawing, an EGL window surface) to a
  * consumer. Megler keeps the frames in software: a back buffer the producer draws, and the front one the consumer (a TextureView)
- * shows. GL consumers (updateTexImage into an external texture) get no pixels yet.
+ * shows. A consumer with OpenGL ES (a texture name given, or attachToGLContext) has the newest frame put on its external texture
+ * by updateTexImage, on its thread with its context current (meglerTexImage: core/src/drivers/mg_java_ndk.c), and the transform
+ * Android gives for a buffer whose rows are top first.
  */
 public class SurfaceTexture {
     public interface OnFrameAvailableListener { void onFrameAvailable(SurfaceTexture t); }
@@ -13,6 +15,16 @@ public class SurfaceTexture {
     private final Object mLock = new Object();
     private int mW, mH;
     private Bitmap mFront, mBack;
+    /*
+     * A native producer's frames (meglerPostRgba) take turns in three bitmaps, the oldest written: the one in front until the
+     * last post may still be drawn. A view's list draws the front bitmap by reference, and the render thread draws the list
+     * while the next frame comes: with two, the producer wrote its next frame into the bitmap a frame recorded a moment
+     * before was still to draw (Facebook's feed video, its own decoder's YV12 pictures at 30 a second on an HP Elite x3,
+     * 0.1.0.934: 18 frames in three minutes drawn so, said by the render thread's line). mThird is the oldest; null until it
+     * is needed, and for good where a bitmap for it could not be had (mThirdRefused): two then, as before.
+     */
+    private Bitmap mThird;
+    private boolean mThirdRefused;
     private Canvas mFrontCanvas, mBackCanvas;
     private boolean mLocked, mReleased;
     private long mTimestamp;
@@ -34,21 +46,35 @@ public class SurfaceTexture {
     public int[] meglerSize() { synchronized (mLock) { return new int[] { mW, mH }; } }
     public Canvas meglerLock(Rect dirty) {
         synchronized (mLock) {
-            if (mReleased) return null;
-            while (mLocked) { try { mLock.wait(); } catch (InterruptedException e) { return null; } if (mReleased) return null; }
-            int w = mW > 0 ? mW : 1, h = mH > 0 ? mH : 1;
-            if (mBack == null || mBack.getWidth() != w || mBack.getHeight() != h) {
-                if (mBackCanvas != null) mBackCanvas.meglerRelease();
-                mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                mBackCanvas = null;
-            }
-            // A bitmap supplied directly by a producer has no owned canvas yet.
-            if (mBackCanvas == null) mBackCanvas = new Canvas(mBack);
-            mLocked = true;
+            if (!lockBack(mW > 0 ? mW : 1, mH > 0 ? mH : 1, false)) return null;
             mBackCanvas.save();
             if (dirty != null) mBackCanvas.clipRect(dirty);
             return mBackCanvas;
         }
+    }
+    /*
+     * The back buffer, w x h, locked for a producer (under mLock): with a canvas on it, or, for a frame written into it whole
+     * (meglerPostRgba), with none. False when the texture is released. An OutOfMemoryError for the bitmap leaves it unlocked.
+     */
+    private boolean lockBack(int w, int h, boolean bare) {
+        if (mReleased) return false;
+        while (mLocked) { try { mLock.wait(); } catch (InterruptedException e) { return false; } if (mReleased) return false; }
+        if (mBack == null || mBack.getWidth() != w || mBack.getHeight() != h) {
+            if (mBackCanvas != null) mBackCanvas.meglerRelease();
+            mBackCanvas = null;
+            mBack = null;
+            mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        }
+        if (bare) {
+            // (What a canvas drew into it is in its pixels once the canvas lets go; the frame then replaces all of them.)
+            if (mBackCanvas != null) mBackCanvas.meglerRelease();
+            mBackCanvas = null;
+        } else if (mBackCanvas == null) {
+            // A bitmap supplied directly by a producer has no owned canvas yet.
+            mBackCanvas = new Canvas(mBack);
+        }
+        mLocked = true;
+        return true;
     }
     public void meglerPost(Canvas c) {
         synchronized (mLock) {
@@ -59,7 +85,7 @@ public class SurfaceTexture {
                 mLock.notifyAll();
                 return;
             }
-            mBackCanvas.restore();
+            if (mBackCanvas != null) mBackCanvas.restore();
             Bitmap f = mFront; mFront = mBack; mBack = f;
             // The canvas belongs to its buffer. Creating another on every post
             // leaves competing GPU copies until GC and forces their pixels back
@@ -70,7 +96,7 @@ public class SurfaceTexture {
                 mBackCanvas = null;
                 mBack = null;
             }
-            mLocked = false; mTimestamp = System.nanoTime();
+            mLocked = false; mTimestamp = meglerStamp();
             mLock.notifyAll();
         }
         android.view.View v = meglerView;
@@ -79,35 +105,116 @@ public class SurfaceTexture {
         if (l != null && h != null) h.post(() -> l.onFrameAvailable(this));
     }
     public boolean meglerValid() { return !mReleased; }
+    /** A new frame's stamp (under mLock): the time, and never one of a frame before, which a consumer tells frames apart by. */
+    private long meglerStamp() { long now = System.nanoTime(); return now > mTimestamp ? now : mTimestamp + 1; }
     private Bitmap mStage;
-    /** A native producer's frame (core/src/drivers/mg_java_ndk.c's TextureView windows, ANativeWindow_lock): w x h RGBA at addr, bottom row first when flip. */
+    /**
+     * A native producer's frame (core/src/drivers/mg_java_ndk.c's TextureView windows, ANativeWindow_lock): w x h RGBA at addr,
+     * bottom row first when flip. The buffer it becomes is the frame's size, as on Android, where a producer's buffers are
+     * the size it asked for (ANativeWindow_setBuffersGeometry) and the consumer scales them: the view draws it scaled to
+     * itself. It was the texture's default buffer size, the view's: Facebook's own decoder's 536x670 pictures (YV12) for a
+     * 1440x1800 TextureView took two 10 MB bitmaps besides the picture, and in its 32-bit process, two gigabytes of addresses
+     * cut into stretches of 7 MB at most, the first of them could not be made (OutOfMemoryError: Bitmap 1440x1800, 0.1.0.872):
+     * no picture was ever shown.
+     */
     public void meglerPostRgba(long addr, int w, int h, boolean flip) {
-        if (mStage == null || mStage.getWidth() != w || mStage.getHeight() != h) mStage = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         // A TextureView is opaque unless set otherwise, and Android then shows the producer's colours whatever their alpha: a
         // decoder's RGBA with alpha 0 would be a transparent picture here.
         android.view.View v = meglerView;
-        mStage.meglerSetRgba(addr, v instanceof android.view.TextureView && ((android.view.TextureView) v).isOpaque());
-        Canvas c = meglerLock(null);
-        if (c == null) return;
+        boolean opaque = v instanceof android.view.TextureView && ((android.view.TextureView) v).isOpaque();
+        if (!flip) {
+            // Written into the oldest of the three buffers as it is: nothing staged, nothing drawn.
+            mStage = null;
+            Bitmap b;
+            synchronized (mLock) {
+                if (!lockBack(w, h, true)) return;
+                if (mThird != null && (mThird.getWidth() != w || mThird.getHeight() != h)) mThird = null;
+                if (mThird == null && mFront != null && !mThirdRefused) {
+                    try { mThird = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); } catch (OutOfMemoryError e) { mThirdRefused = true; }
+                }
+                // (The back buffer was in front until the last post: it waits a post more, and the oldest is written.)
+                if (mThird != null) { Bitmap t = mThird; mThird = mBack; mBack = t; }
+                b = mBack;
+            }
+            try { b.meglerSetRgba(addr, opaque); } finally { meglerPost(null); }
+            return;
+        }
+        if (mStage == null || mStage.getWidth() != w || mStage.getHeight() != h) mStage = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        mStage.meglerSetRgba(addr, opaque);
+        Canvas c;
+        synchronized (mLock) {
+            if (!lockBack(w, h, false)) return;
+            c = mBackCanvas;
+            c.save();
+        }
         try {
             c.save();
-            if (flip) c.scale(1, -1, c.getWidth() / 2f, c.getHeight() / 2f);
+            c.scale(1, -1, w / 2f, h / 2f);
             c.drawColor(0, PorterDuff.Mode.CLEAR);
-            c.drawBitmap(mStage, null, new Rect(0, 0, c.getWidth(), c.getHeight()), null);
+            c.drawBitmap(mStage, 0, 0, null);
             c.restore();
         } finally { meglerPost(c); }
     }
     /** The latest frame (null before the first). */
     public Bitmap meglerFront() { synchronized (mLock) { return mFront; } }
-    public void updateTexImage() { if (mReleased) throw new IllegalStateException("updateTexImage on a released SurfaceTexture"); }
+    /**
+     * The same, and when it came (its stamp, as getTimestamp) in stamp[0], read together: a TextureView tells its listener of
+     * each new frame it draws by the stamp -- the bitmap alone does not say it, the buffers taking turns.
+     */
+    public Bitmap meglerFront(long[] stamp) { synchronized (mLock) { stamp[0] = mTimestamp; return mFront; } }
+    /*
+     * The GL side (core/src/drivers/mg_java_ndk.c): the texture of the layer's that the app's external texture is an EGL image
+     * of, and when the frame last put there was posted. A frame from a canvas (Surface.lockCanvas), a decoder (MediaCodec), a
+     * native producer (ANativeWindow_lock, an EGL window surface on the texture's Surface) or the camera is the front bitmap;
+     * updateTexImage puts the newest on the texture. It was a call that did nothing: WebRTC's decoded pictures (its
+     * SurfaceTextureHelper) were drawn from an empty texture, black (XStreaming, issue #88), and Flutter's Texture widgets
+     * showed black where a frame was cleared to nothing -- KMPlayer's subtitles' texture over the whole video (issue #77).
+     */
+    private long mMeglerGl;
+    private long mLatched = -1;
+    private static native long meglerTexImage(long state, int tex, Bitmap frame);
+    private static native void meglerTexGone(long state, boolean gl);
+    public void updateTexImage() {
+        if (mReleased) throw new IllegalStateException("updateTexImage on a released SurfaceTexture");
+        Bitmap f;
+        long t;
+        synchronized (mLock) { f = mFront; t = mTimestamp; }
+        if (mTex == 0 || f == null || t == mLatched) return;
+        mLatched = t;
+        mMeglerGl = meglerTexImage(mMeglerGl, mTex, f);
+    }
     public void releaseTexImage() {}
-    public void detachFromGLContext() { mTex = 0; }
-    public void attachToGLContext(int tex) { mTex = tex; }
-    public void getTransformMatrix(float[] m) { android.opengl.Matrix.setIdentityM(m, 0); }
+    /** Its context current, as Android asks: the layer's texture and image of this context go with it. */
+    public void detachFromGLContext() {
+        if (mMeglerGl != 0) meglerTexGone(mMeglerGl, true);
+        mMeglerGl = 0;
+        mLatched = -1;
+        mTex = 0;
+    }
+    public void attachToGLContext(int tex) { mTex = tex; mLatched = -1; }
+    /** As Android's for a whole buffer: texture coordinates turned upside down, the buffer's rows being top first. */
+    private boolean mMeglerTransformSaid;
+    public void getTransformMatrix(float[] m) {
+        // (Said once a texture: an app that asks draws the texture's frames with OpenGL ES itself, with this matrix, which
+        // is the whole frame turned upside down -- no crop, the frame being its picture's size.)
+        if (!mMeglerTransformSaid) {
+            mMeglerTransformSaid = true;
+            int w, h;
+            synchronized (mLock) { w = mFront != null ? mFront.getWidth() : 0; h = mFront != null ? mFront.getHeight() : 0; }
+            android.util.Log.i("MeglerMedia", "SurfaceTexture@" + Integer.toHexString(System.identityHashCode(this)) + " (" + (meglerView != null ? "shown by a "
+                + meglerView.getClass().getName() : "shown by no view") + ", its frame " + w + "x" + h + "): the app asks for its transform matrix (the "
+                + "whole frame, upside down), and draws its frames itself");
+        }
+        android.opengl.Matrix.setIdentityM(m, 0);
+        m[5] = -1f;
+        m[13] = 1f;
+    }
     public long getTimestamp() { return mTimestamp; }
     public int getDataSpace() { return 0; }
     public boolean isSingleBuffered() { return false; }
     public void release() {
+        // (No context may be current: the layer's memory for the texture goes, its OpenGL objects stay with their context.)
+        if (mMeglerGl != 0) { meglerTexGone(mMeglerGl, false); mMeglerGl = 0; }
         synchronized (mLock) {
             if (mReleased) return;
             mReleased = true;

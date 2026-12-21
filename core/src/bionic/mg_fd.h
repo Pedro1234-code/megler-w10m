@@ -49,6 +49,13 @@ int mg_fd_install(void *ref, bool cloexec);
 void mg_fd_moved(void *held);
 i64 mg_fd_seek(int fd, i64 offset, int whence);
 int mg_fd_close(int fd);
+/* Descriptor `fd` is the process of linker scope `ld_scope`'s own from now on (0: the app's own), as one handed to it is. */
+void mg_fd_set_process(int fd, int ld_scope);
+/* That process has ended: its own sockets that no live process shares are shut, as the kernel's close of a dead process's
+   last descriptor of them shuts them (their numbers stay taken); how many. */
+int mg_fd_close_process(int ld_scope);
+/* shutdown(fd, SHUT_RDWR) of a socket (mg_net.c): its peer hears its end. 0, or -1 for a descriptor that is no socket. */
+int mg_net_shutdown_fd(int fd);
 /* An open and a close that bionic makes inside its C library for an app's call (fopen's, fclose's...): through libc.so's
    open and close, and so through __openat and ___close, where an app may hook them (mg_libc_io.c). */
 int mg_guest_open(const char *path, int flags, int mode);
@@ -66,6 +73,8 @@ char *mg_fd_file_path(int fd, u32 *ino);
  * mg_fd_shm_map gives: NULL with GE_NODEV for anything else, or where the range is past the file's end.
  */
 void *mg_fd_file_map(int fd, u64 offset, size_t len, void **base, size_t *mapped);
+/* A private copy-on-write view of a regular file's bytes (mg_file_map_cow), opened for reading; NULL with errno ENODEV for any other. */
+void *mg_fd_file_map_cow(int fd, u64 offset, size_t len, void **base, size_t *mapped);
 /*
  * The same view for a mapping that is private and read-only, where the descriptor is of a file of the host's own
  * (mg_fs_mount_host_file) opened read-only and the range is within it; NULL for anything else, errno left as it was.
@@ -94,6 +103,15 @@ int mg_fd_shm_set_prot(int fd, int prot);
 int mg_fd_shm_prot(int fd);
 /* Its size, or -1. */
 i64 mg_fd_shm_size(int fd);
+/*
+ * Whether it is shared memory never written nor mapped shared and writable since it was made: all zero, as it was made.
+ * A private mapping of it (mmap) is then fresh memory, with nothing to copy into it.
+ */
+bool mg_fd_shm_zero(int fd);
+/* Whether it is shared memory named `name` (ashmem's name, ASHMEM_SET_NAME or ashmem_create_region's). */
+bool mg_fd_shm_named(int fd, const char *name);
+/* Its name, malloc'd; NULL for a descriptor that is not shared memory, or one of no name. */
+char *mg_fd_shm_name(int fd);
 
 /* A descriptor whose object another module implements. Each call may be NULL. */
 typedef struct mg_fd_ops {
@@ -133,6 +151,8 @@ MG_HOSTCB void mg_fd_notify(void);
  * that looks at its object's state under the lock and then waits misses no announcement made after it looked.
  */
 void mg_fd_lock(void);
+/* Mark inherited guest-only descriptors whose open descriptions cannot be shared yet. */
+void mg_fd_fork_child(void);
 void mg_fd_unlock(void);
 void mg_fd_notify_locked(void);
 /*

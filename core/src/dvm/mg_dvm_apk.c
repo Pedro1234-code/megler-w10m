@@ -1,4 +1,5 @@
 /* DEX files out of an APK or a jar. Apart from the rest of the runtime because this alone needs the zip reader, and with it zlib. */
+#include "../artvm/mg_artvm.h"
 #include "mg_dvm_internal.h"
 
 #include <stdio.h>
@@ -20,7 +21,7 @@ typedef struct read_dex {
 } read_dex;
 static read_dex g_read[128];
 static int g_nread;
-static mg_lock g_read_lock = MG_LOCK_INIT;
+static mg_lock g_read_lock = MG_LOCK_NAMED("the APK reads' lock");
 /* The DEX files' bytes: read into memory of the process's, and views of APKs (view_of, below). */
 static u64 g_bytes_read, g_bytes_viewed;
 
@@ -376,4 +377,8 @@ static int add_apk_here(const char *path, int scope)
     return added;
 }
 
-int mg_dvm_add_apk(const char *path) { return mg_dvm_add_apk_scope(path, 0); }
+int mg_dvm_add_apk(const char *path)
+{
+    MG_ART_ROUTE(mg_artvm_add_apk(path) ? 1 : 0);
+    return mg_dvm_add_apk_scope(path, 0);
+}

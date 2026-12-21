@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "shell/Arm64Runtime.h"
 
 #include "ui/SeparateApps.h"
 
@@ -8,6 +9,7 @@
 #include "shell/DevicePortal.h"
 #endif
 #include "shell/BundledApks.h"
+#include "shell/ExtendedExecution.h"
 #include "shell/Files.h"
 #include "shell/Graphics.h"
 #include "shell/LogMirror.h"
@@ -15,6 +17,8 @@
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
+#include "player/PlayService.h"
 #include "ui/AppShell.h"
 
 #include <algorithm>
@@ -24,6 +28,9 @@
 #include <set>
 
 namespace megler::app::ui::separateApps {
+
+using i18n::plural;
+using i18n::t;
 
 namespace {
 
@@ -62,6 +69,7 @@ bool gWorking = false;
 std::string gWorkingLine;
 std::vector<std::function<void()>> gListWaiters; // what waits for the list (askList)
 int gDone = 0, gTotal = 0;           // of the jobs since the worker started
+bool gUpdateAll = false;             // Update All asked for since the worker started (its end says "Update All")
 bool gRefused = false;               // the last install or uninstall done or refused was refused for access (installsRefused)
 bool gSettling = false;              // the shared folder's APK folders are being settled (settleApks): the worker's jobs wait
 /*
@@ -146,7 +154,7 @@ void setStep(const std::string& package, const std::string& step) {
 
 /// A picked APK kept after all: copied into the library, which reads it. Empty, or why not.
 std::string keepCopy(const Job& job, const std::string& package) {
-    setStep(package, "Keeping a copy of " + job.picked->name() + "…");
+    setStep(package, t("separate.keeping", {{"name", job.picked->name()}}));
     const std::string error = job.picked->copyTo(Library::instance().directory() + L"\\" + widen(job.id));
     if (error.empty())
         Library::instance().added(job.id);
@@ -178,7 +186,7 @@ ApkEntry readPicked(const Job& job) {
         entry.iconPath = own + L".icon";
     if (icon) megler_free(icon);
     shellLog::write("separate apps: " + job.picked->name() + " read where it is: " + (entry.report.package.empty() ? "?" : entry.report.package) +
-                    " -- " + entry.report.status());
+                    " -- " + i18n::english([&] { return entry.report.status(); }));
     return entry;
 }
 
@@ -441,11 +449,93 @@ void listInstalled() {
     appPackage::logSharedSpace();
 }
 
+/// Whether this Megler runs its apps' Java on Android's own runtime, ART (docs/ART-PLAN.md): its Android files have
+/// libart.so (32-bit ARM, a phone's), and so its apps' code is compiled ahead of time when they are installed.
+bool artHere() {
+    static const bool here = files::exists(platform::installDirectory() + L"\\android\\lib-art\\libart.so");
+    return here;
+}
+
+/// `package`'s code compiled ahead of time in its own package's process, out of sight (playService::compileAhead), as Android
+/// compiles an app when it installs it: the app's first start then runs compiled code, not dex2oat's 30 s or the JIT's
+/// warm-up. Its .wanted file, which the app leaves when it started with none (artvm/mg_artvm.c), goes once it went. Off the
+/// UI thread; a step of the job, said.
+std::mutex gCompileMutex;            // one compile at a time: the worker's after an install, compileWanted's
+/*
+ * A compile cut off by Megler's suspension, or while it was out of sight (playService::compileAhead, cutOff), is not the app's
+ * failure: its .wanted file is left -- as an app that started uncompiled leaves one -- and compileWanted takes it up again
+ * once Megler is shown (takeUpCutOff) or at the next start, where Megler was ended meanwhile.
+ */
+std::atomic<bool> gCutOff{false};
+void compileAhead(const std::string& package, const std::function<void(const std::string&)>& step) {
+    if (!artHere() || package.empty()) return;
+    std::lock_guard<std::mutex> one(gCompileMutex);
+    step(t("separate.compiling"));
+    bool cutOff = false;
+    const std::string why = playService::compileAhead(package, &cutOff);
+    const std::wstring wanted = appPackage::sharedFolder() + L"\\aot\\" + widen(package) + L".wanted";
+    if (why.empty()) {
+        files::remove(wanted);
+    } else if (cutOff) {
+        files::makeDirectories(appPackage::sharedFolder() + L"\\aot");
+        if (!files::exists(wanted) && !files::write(wanted, "cut off by Megler's suspension\r\n"))
+            shellLog::write(format("separate apps: %s.wanted could not be written (error %lu)", package.c_str(), GetLastError()));
+        gCutOff = true;
+        shellLog::write("separate apps: " + package + "'s compile ahead of time was cut off (" + why + "): it is compiled again once Megler is shown; it runs by the JIT until it is");
+    } else {
+        shellLog::write("separate apps: " + package + "'s code is not compiled ahead of time (" + why + "): it runs by the JIT until it is");
+    }
+}
+
+/// The apps that started with their code not compiled ahead of time -- installed by a Megler that did not compile, or whose
+/// compile out of sight was not over -- and left a .wanted file in the shared folder's aot (artvm/mg_artvm.c): compiled now,
+/// each that is installed and has no job waiting, one at a time. Off the UI thread: after the worker's jobs, and once
+/// after Megler's first list of its apps.
+std::atomic<bool> gWantedRunning{false};
+void compileWanted() {
+    if (!artHere()) return;
+    // (One look at a time: another under way takes up what this one would; a compile cut off meanwhile is taken up after it.)
+    if (gWantedRunning.exchange(true)) return;
+    struct Done {
+        ~Done() { gWantedRunning = false; }
+    } done;
+    // Megler's own work while it compiles (shell/ExtendedExecution.h): begun with the first compile.
+    std::optional<extendedExecution::Work> work;
+    const std::wstring folder = appPackage::sharedFolder() + L"\\aot";
+    for (const std::wstring& name : files::list(folder, L"*.wanted")) {
+        const std::string package = narrow(name.substr(0, name.size() - 7));
+        bool installed = false, queued = false, working;
+        {
+            std::lock_guard<std::mutex> lock(gMutex);
+            const std::string identity = identityOf(package);
+            for (const auto& a : gInstalled)
+                if (a.identity == identity) installed = true;
+            queued = std::any_of(gJobs.begin(), gJobs.end(), [&](const Job& j) { return j.package == package; });
+            working = gWorking && gRunningNow && gRunning.package == package;
+        }
+        if (!installed) {
+            files::remove(folder + L"\\" + name);
+            continue;
+        }
+        if (queued || working) continue;
+        shellLog::write("separate apps: " + package + " started with its code not compiled ahead of time, or its compile was cut off: compiled now, out of sight");
+        if (!work) work.emplace("the compiles ahead of time wanted");
+        compileAhead(package, [&](const std::string& said) {
+            std::lock_guard<std::mutex> lock(gMutex);
+            gStatus[package].step = said;
+            gGeneration++;
+        });
+        std::lock_guard<std::mutex> lock(gMutex);
+        gStatus[package].step.clear();
+        gGeneration++;
+    }
+}
+
 /// One job. Off the UI thread.
 void run(Job& job, int number, int total) {
     const std::string title = job.move && job.entry.id.empty() ? job.identity : job.entry.title();
     auto stepOf = [&](const std::string& what) {
-        return total > 1 ? format("%s (%d of %d): ", title.c_str(), number, total) + what : what;
+        return total > 1 ? t("separate.ofTotal", {{"app", title}, {"index", std::to_string(number)}, {"count", std::to_string(total)}, {"step", what}}) : what;
     };
     if (job.move) {
         // The installed package, with its private files, to the volume Megler's apps are kept on: Windows moves it, and
@@ -457,10 +547,10 @@ void run(Job& job, int number, int total) {
                 if (a.identity == job.identity) app = a;
         }
         if (app.fullName.empty()) {
-            setStep(job.package, "It is not installed.");
+            setStep(job.package, t("separate.notInstalled"));
             return;
         }
-        setStep(job.package, stepOf("Moving it…"));
+        setStep(job.package, stepOf(t("separate.moving")));
         const appPackage::InstallResult result =
             appPackage::moveToKeptVolume(app, [&](const std::string& said) { setStep(job.package, stepOf(said)); });
         if (result.ok) {
@@ -477,13 +567,13 @@ void run(Job& job, int number, int total) {
         ApkEntry entry = job.entry;
         std::string package = job.package;
         if (job.picked) {
-            setStep("", stepOf("Reading " + job.picked->name() + "…"));
+            setStep("", stepOf(t("separate.reading", {{"name", job.picked->name()}})));
             entry = readPicked(job);
             package = entry.report.package;
             job.package = package;
-            if (!entry.report.ready()) {
+            if (!arm64Runtime::canPackage(entry)) {
                 const std::string kept = keepCopy(job, package);
-                setStep(package, "It can't run here: " + entry.report.status() + (kept.empty() ? " It is kept in the library." : " (" + kept + ")"));
+                setStep(package, t("separate.cannotRun", {{"why", arm64Runtime::packagingProblem(entry)}}) + (kept.empty() ? " " + t("separate.keptInLibrary") : " (" + kept + ")"));
                 return;
             }
             std::lock_guard<std::mutex> lock(gMutex);
@@ -495,7 +585,7 @@ void run(Job& job, int number, int total) {
              * another APK of it: Ozon's, unpacked again from RuStore, was replaced in its job by the entry Update All had taken
              * an hour before, whose package was made from the old APK and its splits, and the new copy was removed (778).
              */
-            if (job.whenRead) setStep(package, stepOf("Reading the APK…"));
+            if (job.whenRead) setStep(package, stepOf(t("separate.readingApk")));
             bool found = false;
             for (int i = 0; i < 600; i++) {
                 const auto now = Library::instance().find(job.id);
@@ -506,25 +596,25 @@ void run(Job& job, int number, int total) {
                 // After a new build every APK is read again, in the library's order: Update All's first app (2GIS, read
                 // among the last) waited 40 s for the 73 before it on the HP's 847.
                 if (i == 0) Library::instance().readNext(job.id);
-                if (i == 0 && !job.whenRead) setStep(package, stepOf("Reading the APK…"));
+                if (i == 0 && !job.whenRead) setStep(package, stepOf(t("separate.readingApk")));
                 Sleep(500);
             }
             if (!found || (!job.whenRead && entry.report.package != job.package)) {
                 shellLog::write("separate apps: " + job.id + " is no longer in the library" +
                                 (found ? " as " + job.package + "'s APK" : std::string()) + ": not installed");
-                setStep(package, "It is no longer in Megler's library.");
+                setStep(package, t("separate.notInLibrary"));
                 return;
             }
             package = entry.report.package;
             job.package = package;
-            if (!entry.analysed || !entry.report.ready()) {
-                setStep(package, "It can't run here: " + entry.report.status());
+            if (!entry.analysed || !arm64Runtime::canPackage(entry)) {
+                setStep(package, t("separate.cannotRun", {{"why", arm64Runtime::packagingProblem(entry)}}));
                 return;
             }
         }
         // The APK is not packed: make keeps it in the shared folder, where the package's app reads it. An update takes it
         // from there as it is, or, from a package made before 645, copies it there while that package is still installed.
-        setStep(package, stepOf("Making the package…"));
+        setStep(package, stepOf(t("separate.making")));
         // Google Play services or Google Play Store, installed from an older APK than Megler's package brings now: its next
         // package (Update All, after an update of Megler) is made from Megler's (bundledApks::replacementFor), whose report is
         // the library's once it is installed. (An APK of the library's not installed yet is the user's choice, and installed
@@ -579,7 +669,7 @@ void run(Job& job, int number, int total) {
              * do (a user's phone, 0.1.0.671); the package is made all the same, for Windows's own installer.
              */
             if (result.accessDenied) {
-                setStep(package, appPackage::accessDeniedText("Open the Package (below): Windows's own installer installs it.") +
+                setStep(package, appPackage::accessDeniedText(t("separate.accessDenied.below")) +
                                      (kept.empty() ? std::string() : " (" + kept + ")"));
                 return;
             }
@@ -592,15 +682,8 @@ void run(Job& job, int number, int total) {
             const bool untrusted = appPackage::untrustedCertificate(result.said);
             // (Desktop Windows opens no certificate an app hands it: the command that makes the machine trust it, or the
             // certificate in File Explorer.)
-            const std::string trust =
-                platform::isMobile()
-                    ? " Windows does not trust the certificate Megler signs apps' packages with: open the certificate (below), let Windows "
-                      "install it, and install the app again."
-                    : " Windows does not trust the certificate Megler signs apps' packages with. Trust it once, as administrator: "
-                      "Copy the Command (below) and run it in PowerShell run as administrator -- " + appPackage::trustCommand() +
-                          " -- or Show the Certificate, open it, Install Certificate, Local Machine, Trusted People. Then install the "
-                          "app again.";
-            setStep(package, result.said + (untrusted ? trust : " The package is made: Windows's installer can install it (below).") +
+            const std::string trust = " " + (platform::isMobile() ? t("separate.untrusted.phone") : t("separate.untrusted.pc", {{"command", appPackage::trustCommand()}}));
+            setStep(package, result.said + (untrusted ? trust : " " + t("separate.madeForInstaller")) +
                                  (kept.empty() ? std::string() : " (" + kept + ")"));
 #endif
             return;
@@ -640,9 +723,10 @@ void run(Job& job, int number, int total) {
             shellLog::write("separate apps: " + job.id + " is another APK in the library since its package was made: kept, to be installed");
         else
             Library::instance().adopt(job.id, made.fullName, made.apkFolder);
+        // Its code compiled ahead of time, as Android does at an install (and Update All after an update of Megler's).
+        compileAhead(package, [&](const std::string& said) { setStep(package, stepOf(said)); });
         // (And where it is, when Windows did not move it to where Megler's apps are kept: InstallResult::note.)
-        setStep(package, "Installed. Its APK is kept once, in the shared folder, where the app and Megler read it." +
-                             (result.note.empty() ? std::string() : " " + result.note));
+        setStep(package, t("separate.installed") + (result.note.empty() ? std::string() : " " + result.note));
     } else {
         appPackage::InstalledApp app;
         {
@@ -652,7 +736,7 @@ void run(Job& job, int number, int total) {
                 if (a.identity == identity) app = a;
         }
         if (app.fullName.empty()) {
-            setStep(job.package, "It is not installed.");
+            setStep(job.package, t("separate.notInstalled"));
             return;
         }
         // An app whose APK is the installed package's: copied back first, so that the library keeps it -- as the library has
@@ -660,14 +744,14 @@ void run(Job& job, int number, int total) {
         // not, and was then never uninstalled, restore having no entry to copy into.
         const std::optional<ApkEntry> now = job.id.empty() ? std::optional<ApkEntry>() : Library::instance().find(job.id);
         if (now && !now->installedPackage.empty()) {
-            setStep(job.package, stepOf("Copying its APK back into Megler…"));
+            setStep(job.package, stepOf(t("separate.copyingBack")));
             const std::string error = Library::instance().restore(now->id);
             if (!error.empty()) {
-                setStep(job.package, "Not uninstalled: " + error);
+                setStep(job.package, t("separate.notUninstalled", {{"why", error}}));
                 return;
             }
         }
-        setStep(job.package, stepOf("Uninstalling…"));
+        setStep(job.package, stepOf(t("separate.uninstalling")));
         const appPackage::InstallResult result = appPackage::uninstall(app);
         setRefused(job.package, !result.ok && result.accessDenied);
         if (result.ok) {
@@ -677,16 +761,28 @@ void run(Job& job, int number, int total) {
                              gInstalled.end());
         }
         // (Refused for access, as an install is where Megler has not got packageManagement: Windows uninstalls it itself.)
-        const std::string elsewhere = platform::isMobile() ? "uninstall it from the phone's list of apps: press and hold it, then Uninstall."
-                                                           : "uninstall it in Windows's Settings, Apps.";
-        setStep(job.package, result.ok             ? std::string("Uninstalled. What it kept in the shared folder, its part of Android's storage, stays.")
+        const std::string elsewhere = t(platform::isMobile() ? "separate.uninstallElsewhere.phone" : "separate.uninstallElsewhere.pc");
+        setStep(job.package, result.ok             ? t("separate.uninstalled")
                              : result.accessDenied ? appPackage::accessDeniedText(elsewhere)
                                                    : result.said);
     }
 }
 
-/// A listing ended: what waited for it goes on. UI thread.
+/// A listing ended: what waited for it goes on (and, after the first since Megler started, the apps whose code is wanted
+/// compiled ahead of time: compileWanted, on a thread of its own, a few seconds on). UI thread.
 void listAnswered() {
+    static bool wantedLooked = false;
+    if (!wantedLooked && artHere()) {
+        wantedLooked = true;
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            try {
+                compileWanted();
+            } catch (...) {
+                shellLog::write("separate apps: the apps wanted compiled ahead of time could not be looked at");
+            }
+        }).detach();
+    }
     std::vector<std::function<void()>> waiters;
     {
         std::lock_guard<std::mutex> lock(gMutex);
@@ -697,16 +793,29 @@ void listAnswered() {
 
 /// The worker: the jobs one after another, then the list again. UI thread.
 void startWorker(AppShell& shell) {
+    bool updateAll;
     {
         std::lock_guard<std::mutex> lock(gMutex);
         if (gWorking || gJobs.empty()) return;
         gWorking = true;
         gDone = 0;
         gTotal = int(gJobs.size());
+        updateAll = gUpdateAll;
     }
+    /*
+     * Megler's own work from here to the jobs' end (shell/ExtendedExecution.h): an extended execution session asked for now,
+     * while Megler is shown -- one asked for once it is minimized and suspended is too late (0.1.0.947: the owner minimized
+     * Megler during Update All, and Windows suspended it for 13 minutes) --, let go of at the end, where a line says how long
+     * the jobs took and how much of it Megler was out of sight and suspended. Taken back by Windows meanwhile, the line said
+     * then names the job under way; the jobs go on where they stopped once Megler runs again.
+     */
+    auto work = std::make_shared<extendedExecution::Work>(updateAll ? "Update All" : "the installs", [] {
+        std::lock_guard<std::mutex> lock(gMutex);
+        return format("job %d of %d", gDone, gTotal) + (gRunningNow ? ", " + (gRunning.package.empty() ? gRunning.identity : gRunning.package) : std::string());
+    });
     AppShell* shellPointer = &shell;
     shell.runInBackground(
-        [] {
+        [work] {
             // (Not while a listing settles the shared folder's APK folders: settleApks, which no longer begins once this has.)
             for (;;) {
                 {
@@ -739,11 +848,21 @@ void startWorker(AppShell& shell) {
                         std::any_of(gJobs.begin(), gJobs.end(), [&](const Job& j) { return j.package == job.package; });
                 gGeneration++;
             }
+            compileWanted();
             {
                 std::lock_guard<std::mutex> lock(gMutex);
                 gListing = true;
             }
             listInstalled();
+            int total;
+            bool updateAll;
+            {
+                std::lock_guard<std::mutex> lock(gMutex);
+                total = gTotal;
+                updateAll = gUpdateAll;
+                gUpdateAll = false;
+            }
+            work->end(format("%s, %d %s", updateAll ? "Update All" : "the installs", total, total == 1 ? "job" : "jobs"));
         },
         [shellPointer] {
             {
@@ -778,7 +897,7 @@ void enqueue(AppShell& shell, Job job) {
         if (!job.package.empty()) {
             Status& s = gStatus[job.package];
             const auto waiting = std::find_if(gJobs.begin(), gJobs.end(), [&](const Job& j) { return j.package == job.package; });
-            const std::string step = job.move ? "Waiting to be moved…" : job.install ? "Waiting…" : "Waiting to uninstall…";
+            const std::string step = t(job.move ? "separate.waiting.move" : job.install ? "separate.waiting" : "separate.waiting.uninstall");
             if (waiting != gJobs.end()) {
                 if (sameRequest(*waiting, job)) return;
                 shellLog::write("separate apps: " + job.package + ": " + (job.move ? "the move" : job.install ? "the install" : "the uninstall") +
@@ -799,7 +918,7 @@ void enqueue(AppShell& shell, Job job) {
             s.queued = true;
         }
         gTotal++;
-        if (!gWorking) gWorkingLine = job.picked ? "Reading " + job.picked->name() + "…" : "Starting…";
+        if (!gWorking) gWorkingLine = job.picked ? t("separate.reading", {{"name", job.picked->name()}}) : t("separate.starting");
         gJobs.push_back(std::move(job));
         gGeneration++;
     }
@@ -811,8 +930,8 @@ bool choosable(const appPackage::AppsVolume& volume) { return !volume.place.offl
 
 /// "12.3 GB free · Megler is here".
 std::string volumeDetail(const appPackage::AppsVolume& volume) {
-    std::string said = volume.freeBytes ? formattedByteCount(volume.freeBytes) + " free" : std::string();
-    if (volume.megler) said += std::string(said.empty() ? "" : " · ") + "Megler is here";
+    std::string said = volume.freeBytes ? t("settings.storage.free", {{"free", formattedByteCount(volume.freeBytes)}}) : std::string();
+    if (volume.megler) said += std::string(said.empty() ? "" : " · ") + t("settings.storage.meglerHere");
     return said;
 }
 
@@ -878,13 +997,9 @@ void askPlace(AppShell& shell) {
     }
     const bool mobile = platform::isMobile();
     AppShell::DialogSpec spec;
-    spec.title = "Where to Keep the Apps";
-    spec.message = std::string("Megler keeps the apps it installs in one place, the same for all of them -- Google Play services and Google "
-                               "Play Store too. Choose it once. Megler's Settings (Apps' Storage) change it later, and move the apps.\n\n"
-                               "Kept there: each app's own package and its private data. The apps' APKs and Android's files are in Megler's "
-                               "shared folder, which Windows keeps ") +
-                   (mobile ? "in the phone's memory wherever the apps are." : "in your user folder wherever the apps are.");
-    spec.buttons = {"Not Now"};
+    spec.title = t("separate.place.title");
+    spec.message = t(mobile ? "separate.place.phone" : "separate.place.pc");
+    spec.buttons = {t("settings.folders.notNow.title")};
     std::vector<std::string> names;
     for (const auto& volume : storage.volumes) {
         if (!choosable(volume)) continue;
@@ -966,24 +1081,23 @@ void askPortalSignIn(AppShell& shell) {
      * when the portal refuses them, and the list asked for again with them at once.
      */
     AppShell::DialogSpec name;
-    name.title = "The Xbox's Device Portal";
-    name.message = "The console's Device Portal, through which Megler installs its apps on an Xbox, asks for its user name and password: "
-                   "those set in Dev Home (Remote access settings). Its user name:";
+    name.title = t("portal.xbox.title");
+    name.message = t("portal.xbox.user");
     name.field = true;
     name.fieldText = devicePortal::savedCredentials().user;
-    name.fieldPlaceholder = "User name";
-    name.buttons = {"Cancel", "Next"};
+    name.fieldPlaceholder = t("portal.xbox.userName");
+    name.buttons = {t("common.cancel"), t("common.next")};
     std::weak_ptr<AppShell> weak = shell.weak_from_this();
     shell.dialog(std::move(name), [weak](int button, std::string user) {
         auto self = weak.lock();
         if (!self || button != 1 || user.empty()) return;
         AppShell::DialogSpec password;
-        password.title = "The Xbox's Device Portal";
-        password.message = "The password of the Device Portal's user " + user + ":";
+        password.title = t("portal.xbox.title");
+        password.message = t("portal.xbox.password", {{"user", user}});
         password.field = true;
         password.secret = true;
-        password.fieldPlaceholder = "Password";
-        password.buttons = {"Cancel", "Sign In"};
+        password.fieldPlaceholder = t("portal.xbox.passwordField");
+        password.buttons = {t("common.cancel"), t("portal.xbox.signIn")};
         self->dialog(std::move(password), [weak, user](int button, std::string word) {
             auto self = weak.lock();
             if (!self || button != 1) return;
@@ -1028,8 +1142,7 @@ bool requireList(AppShell& shell, std::function<void()> retry) {
     }
     refresh(shell);  // asked again, for the next try
     if (state == List::unknown) {
-        shell.alert("Looking at the Installed Apps", "Megler is asking Windows which of its apps are installed, which it needs to know before it "
-                                                     "installs one. Try again in a moment.");
+        shell.alert(t("separate.listing.title"), t("separate.listing"));
         return false;
     }
     const std::string why = listProblem();
@@ -1042,8 +1155,7 @@ bool requireList(AppShell& shell, std::function<void()> retry) {
         askPortalSignIn(shell);
         return false;
     }
-    shell.alert("The Xbox's Device Portal", "The console's Device Portal did not tell Megler which of its apps are installed: " + why +
-                                                " Megler installs nothing until it answers. Then try again.");
+    shell.alert(t("portal.xbox.title"), t("portal.xbox.noList", {{"why", why}}));
 #else
     /*
      * Windows's package manager, which lists, installs and uninstalls the apps' packages, did not answer. Until 2026-11-07
@@ -1051,9 +1163,7 @@ bool requireList(AppShell& shell, std::function<void()> retry) {
      * and there is nothing to turn on: the restricted capabilities packageQuery and packageManagement are in Megler's
      * manifest, and Windows grants them when it installs Megler.
      */
-    shell.alert("Windows Did Not List the Apps",
-                "Windows's package manager did not tell Megler which of its apps are installed (" + why + "). Megler lists, installs and "
-                "uninstalls its apps through it, and installs nothing until it answers. Try again in a moment.");
+    shell.alert(t("separate.noList.title"), t("separate.noList", {{"why", why}}));
 #endif
     return false;
 }
@@ -1146,7 +1256,7 @@ std::vector<std::string> outdatedIds() {
     const auto entries = Library::instance().entries();
     std::lock_guard<std::mutex> lock(gMutex);
     for (const auto& e : entries) {
-        if (e.report.package.empty() || !e.report.ready()) continue;
+        if (e.report.package.empty() || !arm64Runtime::canPackage(e)) continue;
         const Status s = statusLocked(e.report.package);
         if (s.installed == Installed::yes && s.outdated && !s.queued) ids.push_back(e.id);
     }
@@ -1168,12 +1278,33 @@ void updateAll(AppShell& shell) {
     if (!requireList(shell, [&shell] { updateAll(shell); })) return;
     const auto ids = outdatedIds();
     shellLog::write(format("separate apps: update all, %u", unsigned(ids.size())));
+    if (!ids.empty()) {
+        std::lock_guard<std::mutex> lock(gMutex);
+        gUpdateAll = true;
+    }
     for (const auto& id : ids) install(shell, id);
 }
 
 std::string working() {
     std::lock_guard<std::mutex> lock(gMutex);
     return gWorking || !gJobs.empty() ? gWorkingLine : std::string();
+}
+
+void takeUpCutOff(AppShell& shell) {
+    if (!gCutOff.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        if (gWorking || !gJobs.empty() || gListing) return;
+    }
+    if (gWantedRunning.load() || !gCutOff.exchange(false)) return;
+    shellLog::write("separate apps: Megler is shown again after a compile ahead of time was cut off: the compiles wanted are taken up");
+    shell.runInBackground([] {
+        try {
+            compileWanted();
+        } catch (...) {
+            shellLog::write("separate apps: the compiles cut off could not be taken up");
+        }
+    });
 }
 
 bool installsRefused() {
@@ -1217,17 +1348,15 @@ void rescanLibrary(AppShell& shell, bool tell) {
             [shellPointer, tell, added, stray] {
                 refresh(*shellPointer);
                 if (!tell) return;
+                const std::string title = t("separate.rescanned.title");
                 if (!listProblem().empty())
-                    shellPointer->alert("Library Rescanned", "Megler can't tell which apps are installed: " + listProblem());
+                    shellPointer->alert(title, t("library.noList", {{"why", listProblem()}}));
                 else if (*added)
-                    shellPointer->alert("Library Rescanned", format(*added == 1 ? "%u app installed on this phone was added to the library."
-                                                                                 : "%u apps installed on this phone were added to the library.",
-                                                                    *added));
+                    shellPointer->alert(title, plural("separate.rescanned.added", *added));
                 else if (*stray)
-                    shellPointer->alert("Library Rescanned", "The apps installed on this phone that the library lacked could not be added: "
-                                                             "Megler › Log says why.");
+                    shellPointer->alert(title, t("separate.rescanned.failed"));
                 else
-                    shellPointer->alert("Library Rescanned", "Every app of Megler's installed on this phone is in the library already.");
+                    shellPointer->alert(title, t("separate.rescanned.none"));
             });
     });
 }

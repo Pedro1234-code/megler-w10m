@@ -38,6 +38,8 @@ public class ContentResolver {
         /* the phone's text messages and calls that came while the app ran (megler.Phone) */
         if ("sms".equals(a)) return megler.Phone.SMS;
         if ("call_log".equals(a)) return megler.Phone.CALL_LOG;
+        /* the phone's contacts, as ContactsProvider2 keeps them for an app (megler.ContactsProvider) */
+        if (megler.ContactsProvider.AUTHORITY.equals(a)) return megler.ContactsProvider.INSTANCE;
         /* the WebView's developer-mode flags, which the WebView DevTools app would provide (megler.WebViewFlags) */
         ContentProvider web = megler.WebViewFlags.provider(a);
         if (web != null) return web;
@@ -262,7 +264,7 @@ public class ContentResolver {
      * ratios, as Android's), and an IOException where there is none. The whole file decoded at its full size was what it was: a gallery of thumbnails of
      * 13-megapixel photos, each 52 MB.
      */
-    public final android.graphics.Bitmap loadThumbnail(Uri u, android.util.Size s, android.os.CancellationSignal c) throws java.io.IOException {
+    public android.graphics.Bitmap loadThumbnail(Uri u, android.util.Size s, android.os.CancellationSignal c) throws java.io.IOException {
         java.util.Objects.requireNonNull(u);
         java.util.Objects.requireNonNull(s);
         Bundle opts = new Bundle();

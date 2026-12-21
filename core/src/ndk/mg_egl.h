@@ -61,6 +61,15 @@ bool mg_egl_is_gl_name(const char *name);
  * ("trace-gl"): those are for guest calls. NULL when there is no such function.
  */
 void *mg_egl_host(const char *name);
+#if !MG_MOBILE_GRAPHICS
+typedef struct mg_egl_native_fences {
+    void *(*create)(void *display, u32 type, const i32 *attribs);
+    i32 (*wait)(void *display, void *sync, i32 flags, u64 timeout);
+    u32 (*destroy)(void *display, void *sync);
+} mg_egl_native_fences;
+/* Internal handoff between rendering contexts must use driver fences. */
+bool mg_egl_get_native_fences(void *display, mg_egl_native_fences *fences);
+#endif
 
 /*
  * Where EGL and GLES come from. By default ANGLE's two DLLs in the package;
@@ -88,6 +97,13 @@ bool mg_egl_is_mesa(void);
  * level down, all removed where they add up to more. LV's kind of cache (Mesa patch 0037) never evicts an entry.
  */
 void mg_egl_mesa_cache_bound(const char *dir, u64 limit);
+/*
+ * What the D3DKMT core's bring-up journal of a GPU it was never verified on (fdkmt-steps.txt, `n` bytes of `text`) says of
+ * the start that wrote it: 0 it ended well ("ok: ..." or "closed: ..."), 1 it never ended -- the app or the whole phone
+ * stopped while the GPU was being brought up -- or 2 it failed ("failed: ..."), which mesa_load then refuses Mesa for. Its
+ * last line's words in `last`, its lines in *lines (either may be NULL).
+ */
+int mg_egl_mesa_journal_verdict(const char *text, size_t n, char *last, size_t size, unsigned *lines);
 /* megler_gles: "mesa" or "angle", which the process draws with; NULL before EGL is first used. */
 const char *mg_egl_gles(void);
 
@@ -98,11 +114,19 @@ const char *mg_egl_gles(void);
  */
 void *mg_egl_surface_mutex(void *display, void *surface);
 bool mg_egl_keyed_mutex(void *mutex, bool acquire);
+#if MG_MOBILE_GRAPHICS
 /*
  * The mutex of the pbuffer the calling thread draws into taken back after the shell's copy, the thread's context current
  * on it: acquired, and ANGLE made to bind the context's framebuffer to its device again (Direct3D unbound the texture when
  * the mutex was let go of). False: the mutex was not had.
  */
+#else
+/*
+ * The mutex of the pbuffer the calling thread draws into taken back after the shell's copy, the thread's context current
+ * on it: acquired, and ANGLE made to bind the context's framebuffer to its device again (Direct3D unbound the texture when
+ * the mutex was let go of). False: acquiring the mutex or restoring the binding failed.
+ */
+#endif
 bool mg_egl_keyed_mutex_back(void *mutex);
 
 /*
@@ -141,6 +165,32 @@ void mg_egl_mesa_said(const char *line);
 /* What Mesa's core calls for a reserve of addresses when an allocation of its found no room (mg_egl.c; fd_kmt.c). */
 int mg_egl_mesa_reserve_for(unsigned long long bytes);
 u32 mg_egl_lost(void);
+#if !MG_MOBILE_GRAPHICS
+/* EGL attribute for requesting reset notification from the selected Mesa D3D12 implementation, or 0. */
+i32 mg_egl_mesa_reset_strategy_attribute(void *display);
+
+/* Temporarily use the current draw surface for reading. Returns 0 or an EGL error. */
+typedef struct mg_egl_readback_surface {
+    void *ctx, *read;
+} mg_egl_readback_surface;
+i32 mg_egl_readback_surface_begin(void *display, void *draw, mg_egl_readback_surface *saved);
+i32 mg_egl_readback_surface_end(void *display, void *draw, const mg_egl_readback_surface *saved);
+
+/* With the read framebuffer selected, whether its implementation-defined format is byte BGRA. */
+bool mg_egl_readback_bgra(bool es2, const char *extensions, void (*get)(u32, i32 *));
+
+typedef struct mg_egl_readback_pack {
+    i32 alignment, row_length, skip_rows, skip_pixels, buffer;
+    i32 invert_mesa, reverse_angle;
+} mg_egl_readback_pack;
+/* Save the app's pixel pack state and select contiguous, bottom-first CPU output.
+ * Call finish after reading. A failed begin leaves the state as it was. */
+bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, bool es3, const char *extensions,
+                                void (*get)(u32, i32 *), void (*store)(u32, i32), void (*bind)(u32, u32));
+void mg_egl_readback_pack_finish(const mg_egl_readback_pack *saved, void (*store)(u32, i32), void (*bind)(u32, u32));
+/* Check for a reset reported by the current Mesa D3D12 context, when it supports reset notification. */
+void mg_egl_poll_mesa_reset(void);
+#endif
 bool mg_egl_lost_take_current(void);
 void mg_egl_lost_refused(const char *what);
 extern u64 mg_egl_lost_grace_ns;
@@ -148,6 +198,10 @@ extern u64 mg_egl_lost_grace_ns;
 /* What ANGLE gives on this device -- display, Direct3D feature level, GL version and limits -- a line at a time. */
 /* Why ANGLE's Direct3D device is gone (an HRESULT), or 0 while it is there or there is none. */
 u32 mg_egl_device_removed(void);
+/* ANGLE's device removed, as an app's swap tells it: EGL_CONTEXT_LOST (said once); false on Mesa, which mg_egl_lost tells. */
+bool mg_egl_angle_lost(void);
+/* Tests: ANGLE's device taken as removed for `reason` (0: as the device says). */
+void mg_egl_set_device_removed(u32 reason);
 /* The graphics memory ANGLE's device (the app's display) has used, and its budget, in MB; false while there is no device. */
 bool mg_egl_gpu_memory(u32 *used_mb, u32 *budget_mb);
 /* What the app's OpenGL objects take, as ANGLE estimates it (EGL_ANGLE_memory_usage_report): its buffers, textures and
@@ -168,6 +222,19 @@ char *mg_egl_vtf_fetch(const char *src);
  * nothing could be drawn. The probe runs it (gles-sample-*, gles-shadow-array-*).
  */
 int mg_egl_draw_checks(void (*say)(void *user, const char *line), void *user);
+/*
+ * ANGLE's blob cache on the app's display (EGL_ANDROID_blob_cache, the data folder's angle-cache: its linked programs and,
+ * with cacheCompiledShader, its translated shaders) so far in this process: entries handed back to ANGLE, asked for and
+ * not there, kept. For the tests (core/tests/mg_angle_windows.c, gl3_shader_cache).
+ */
+void mg_egl_blob_counts(int *found, int *missed, int *kept);
+/*
+ * With an OpenGL ES 3 context current: the pieces of Subway Surfers' reflective shader that hung the HP Elite x3's Adreno under
+ * ANGLE (a samplerCube read with a long reflection, the bent world, the cube's formats as ANGLE is given them), drawn one at a
+ * time, a line before each and after it; the number drawn, -1 where the device was lost (the line before says which). The
+ * probe runs it under the flag probe-cube (gles-cube-*); probe-cube-skip-<name> leaves one out.
+ */
+int mg_egl_cube_checks(void (*say)(void *user, const char *line), void *user);
 
 /*
  * A picture for an "external" texture of the app's (a SurfaceTexture's): on
@@ -178,6 +245,13 @@ int mg_egl_draw_checks(void (*say)(void *user, const char *line), void *user);
  * What the app had bound is as it was afterwards.
  */
 bool mg_egl_external_upload(u32 external, u32 *helper, void **image, int *helper_w, int *helper_h, const u8 *rgba, int w, int h);
+/*
+ * The same, and flushed: for a texture another context of the share group draws from (WebRTC's renderer draws what its
+ * SurfaceTextureHelper's thread latched). And what a caller keeps for it let go: the texture deleted and the image destroyed,
+ * with the context they were made in current, as Android's SurfaceTexture.detachFromGLContext asks it to be.
+ */
+bool mg_egl_external_upload_flushed(u32 external, u32 *helper, void **image, int *helper_w, int *helper_h, const u8 *rgba, int w, int h);
+void mg_egl_external_forget(u32 *helper, void **image);
 
 /*
  * Hardware buffers' textures (ndk/mg_ahb.c): an EGL image of a buffer's texture, made with the buffer's pixels the first
@@ -236,6 +310,11 @@ void mg_gltex_report(char *out, size_t size);
 void mg_gltex_recent(char *out, size_t size);
 /* What the app's textures held now come to as ANGLE keeps them (the levels made, less the textures deleted). */
 u64 mg_gltex_held_bytes(void);
+/* mg_gltex.c: context `ctx` (NULL: none) is current on the calling thread now, its textures share group `group` (mg_egl.c's
+   live contexts; 0 where it is not followed): the texture policy's tables by name are that group's. */
+void mg_gltex_made_current(void *ctx, u32 group);
+/* mg_gltex.c: the last context of share group `group` is gone: its tables are free for another group. */
+void mg_gltex_group_gone(u32 group);
 /* Where mg_gltex.c finds the OpenGL functions it calls for itself (ANGLE's own, by name); whether it has found them (none yet, or reset since). */
 void mg_gltex_set_host(void *(*resolve)(const char *name));
 bool mg_gltex_hosted(void);
@@ -269,6 +348,8 @@ bool mg_gltex_etc_decode(u32 format, const u8 *block, u8 px[16][4]);
  */
 size_t mg_gltex_etc_halved_size(u32 format, u32 w, u32 h);
 size_t mg_gltex_etc_halve(u32 format, const u8 *in, u32 w, u32 h, u8 *out);
+/* ETC to this OpenGL as the app gave it, at its own size (1), not (0), or as the process's OpenGL is: Mesa's samples it itself (-1; tests). */
+void mg_gltex_set_etc_native(int on);
 /* Back to nothing known (tests): the functions it calls, the formats this OpenGL has, what was counted, the textures held, this thread's bindings. */
 void mg_gltex_reset(void);
 /*
